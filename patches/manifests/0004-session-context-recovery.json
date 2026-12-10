@@ -1,0 +1,37 @@
+{
+  "id": "session-context-recovery",
+  "patchFile": "0004-session-context-recovery.patch",
+  "patchSha256": "17ee14ff9b3ffdcdb3db3bdeff9b86104742064ba43b5ef9c5081b09c371f46f",
+  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "ownedPaths": [
+    "apps/host-daemon/src/app.ts",
+    "apps/host-daemon/src/command-dispatch-support.ts",
+    "apps/host-daemon/src/command-handlers/thread-recovery.test.ts",
+    "apps/host-daemon/src/command-handlers/thread.ts",
+    "apps/host-daemon/src/command-router.ts",
+    "apps/host-daemon/src/server-client.ts",
+    "apps/host-daemon/src/server-connection.test.ts",
+    "apps/host-daemon/src/server-connection.ts",
+    "apps/server/src/internal/session.ts",
+    "apps/server/src/services/threads/thread-recovery-context.ts",
+    "apps/server/test/threads/thread-recovery-context.test.ts",
+    "packages/agent-runtime/src/bridge-protocol-adapter.ts",
+    "packages/agent-runtime/src/provider-adapter.ts",
+    "packages/agent-runtime/src/runtime.ts",
+    "packages/agent-runtime/src/types.ts",
+    "packages/host-daemon-contract/src/session.ts",
+    "packages/provider-bridge-protocol/src/requests.ts"
+  ],
+  "buildTargets": [
+    "@bb/provider-bridge-protocol",
+    "@bb/host-daemon-contract",
+    "@bb/agent-runtime",
+    "@bb/host-daemon",
+    "@bb/server"
+  ],
+  "testCommands": [
+    "pnpm --filter @bb/server exec vitest run test/threads/thread-recovery-context.test.ts",
+    "pnpm --filter @bb/host-daemon exec vitest run src/command-handlers/thread-recovery.test.ts src/server-connection.test.ts",
+    "pnpm --filter @bb/agent-runtime exec vitest run src/bridge-protocol-adapter.test.ts src/runtime.lifecycle.test.ts"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "remote-file-and-script-cli",
+  "patchFile": "0006-remote-file-and-script-cli.patch",
+  "patchSha256": "39e02dbe271c4b27334834f0995e481b5b20b81a24b3babcd6f28e858b6305f5",
+  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "ownedPaths": [
+    "apps/cli/src/__tests__/command-output/file.test.ts",
+    "apps/cli/src/__tests__/command-output/terminal-script.test.ts",
+    "apps/cli/src/__tests__/failing-server-guard.test.ts",
+    "apps/cli/src/commands/file.ts",
+    "apps/cli/src/commands/terminal-script.ts",
+    "apps/cli/src/commands/terminal.ts",
+    "packages/templates/src/templates/bb-guide-customization.md",
+    "packages/templates/src/templates/bb-guide-terminals.md",
+    "plugins/bb-guide/introduction.ts",
+    "plugins/bb-guide/skills/bb-cli/SKILL.md",
+    "plugins/bb-guide/skills/bb-cli/references/command-index.md"
+  ],
+  "buildTargets": [
+    "@bb/templates",
+    "@bb/cli",
+    "@bb/host-daemon",
+    "bb-plugin-bb-guide"
+  ],
+  "testCommands": [
+    "pnpm --filter @bb/cli exec vitest run src/__tests__/command-output/file.test.ts src/__tests__/command-output/terminal-script.test.ts src/__tests__/bb-cli-skill-coverage.test.ts src/__tests__/failing-server-guard.test.ts",
+    "pnpm --filter bb-plugin-bb-guide exec vitest run server.test.ts"
+  ]
+}

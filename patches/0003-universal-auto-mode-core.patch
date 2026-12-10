@@ -1,0 +1,2892 @@
+diff --git a/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx b/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx
+index 30bf0ec8be179410a9097e3751c3282a5c242902..82bb65fc253c9d1688e5b06d34dd3b01a6ed913a 100644
+--- a/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx
++++ b/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx
+@@ -15,6 +15,7 @@ import {
+ } from "react";
+ import { createPortal } from "react-dom";
+ import { useImmediateRouteNavigate } from "@/components/ui/app-route-anchor";
++import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
+ import type { IconName } from "@bb/shared-ui/icon";
+ import type { PromptMentionLinkResolver } from "@bb/client-core";
+ import {
+@@ -823,9 +824,37 @@ export function ThreadDetailPromptArea({
+   const permissionMode = isPermissionSnapshot
+     ? (defaultExecutionOptions?.permissionMode ?? selectedPermissionMode)
+     : selectedPermissionMode;
++  const { mutate: updateThreadPermissionMode } = useUpdateThread({
++    errorMessage: "Failed to change permission mode.",
++  });
++  const handlePermissionModeChange = useCallback(
++    (nextMode: PermissionMode) => {
++      setSelectedPermissionMode(nextMode);
++      if (
++        !isHandoffSelection &&
++        nextMode !== permissionMode &&
++        thread.archivedAt === null &&
++        thread.status !== "pending"
++      ) {
++        updateThreadPermissionMode({
++          id: thread.id,
++          permissionMode: nextMode,
++        });
++      }
++    },
++    [
++      isHandoffSelection,
++      permissionMode,
++      setSelectedPermissionMode,
++      thread.archivedAt,
++      thread.id,
++      thread.status,
++      updateThreadPermissionMode,
++    ],
++  );
+   const setPermissionMode = isPermissionSnapshot
+     ? ignorePermissionModeChange
+-    : setSelectedPermissionMode;
++    : handlePermissionModeChange;
+   const fallbackIdentity = modelFallback
+     ? `${thread.id}:${modelFallback.sourceSeq}`
+     : null;
+diff --git a/apps/cli/src/commands/thread/actions.ts b/apps/cli/src/commands/thread/actions.ts
+index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b54db0bab 100644
+--- a/apps/cli/src/commands/thread/actions.ts
++++ b/apps/cli/src/commands/thread/actions.ts
+@@ -52,6 +52,7 @@ interface ThreadUpdateCommandOptions {
+   section?: string;
+   clearSection?: boolean;
+   model?: string;
++  permissionMode?: string;
+   reasoningLevel?: string;
+   visibility?: string;
+   parentNotifications?: string;
+@@ -156,6 +157,7 @@ interface ThreadUpdateBody {
+   sectionId?: string | null;
+   parentThreadId?: string | null;
+   model?: string;
++  permissionMode?: PermissionMode;
+   reasoningLevel?: ReasoningLevel;
+   visibility?: ThreadVisibility;
+   parentNotifications?: ThreadParentNotifications;
+@@ -179,6 +181,10 @@ export function registerActionsCommands(
+       "--model <model>",
+       "Set the sticky model applied on the thread's next turn",
+     )
++    .option(
++      "--permission-mode <mode>",
++      "Set the live permission mode for this thread: accept-edits, auto, or full (takes effect immediately)",
++    )
+     .option(
+       "--reasoning-level <level>",
+       "Set the sticky reasoning level applied on the thread's next turn: low, medium, high, xhigh, max (provider-dependent)",
+@@ -196,6 +202,7 @@ export function registerActionsCommands(
+           if (opts.section && opts.clearSection) {
+             throw new Error("Cannot combine --section with --clear-section.");
+           }
++          const permissionMode = parsePermissionMode(opts.permissionMode);
+           const reasoningLevel = parseReasoningLevel(opts.reasoningLevel);
+           const visibility =
+             opts.visibility === undefined
+@@ -211,12 +218,13 @@ export function registerActionsCommands(
+             !opts.clearSection &&
+             !opts.title &&
+             !opts.model &&
++            !permissionMode &&
+             !reasoningLevel &&
+             !visibility &&
+             !parentNotifications
+           ) {
+             throw new Error(
+-              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --reasoning-level, --visibility, or --parent-notifications.",
++              "No changes requested. Provide --title, --parent-thread, --clear-parent-thread, --section, --clear-section, --model, --permission-mode, --reasoning-level, --visibility, or --parent-notifications.",
+             );
+           }
+ 
+@@ -245,6 +253,9 @@ export function registerActionsCommands(
+           if (opts.model) {
+             body.model = opts.model;
+           }
++          if (permissionMode) {
++            body.permissionMode = permissionMode;
++          }
+           if (reasoningLevel) {
+             body.reasoningLevel = reasoningLevel;
+           }
+@@ -277,6 +288,9 @@ export function registerActionsCommands(
+           if (opts.model) {
+             console.log(`Model: ${opts.model}`);
+           }
++          if (permissionMode) {
++            console.log(`Permission mode: ${permissionMode}`);
++          }
+           if (reasoningLevel) {
+             console.log(`Reasoning level: ${reasoningLevel}`);
+           }
+diff --git a/apps/server/src/internal/interactive-requests.ts b/apps/server/src/internal/interactive-requests.ts
+index 469ec5cb814588215e78e45e1fd4bfcd4da9b443..282a61ece545843c6ad69d37cb7fd40947cbc5b0 100644
+--- a/apps/server/src/internal/interactive-requests.ts
++++ b/apps/server/src/internal/interactive-requests.ts
+@@ -5,7 +5,21 @@ import {
+   typedRoutes,
+   type HostDaemonInternalSchema,
+ } from "@bb/host-daemon-contract";
+-import { hasStoredTurnStarted } from "@bb/db";
++import { formatPendingInteractionSubjectDetailLines } from "@bb/core-ui";
++import type { PendingInteraction } from "@bb/domain";
++import {
++  isApprovalPendingInteractionPayload,
++  isPluginExtensionInteractionRequestPayload,
++  isUserQuestionPendingInteractionPayload,
++  parseExtensionKind,
++} from "@bb/domain";
++import {
++  getPendingInteractionByProviderRequest,
++  getThread,
++  hasStoredTurnStarted,
++} from "@bb/db";
++import { sliceUtf16Head } from "@bb/text-utils";
++import { isParentNotifiableChildThread } from "../services/threads/thread-parent.js";
+ import type { Hono } from "hono";
+ import type { AppDeps } from "../types.js";
+ import { ApiError } from "../errors.js";
+@@ -13,6 +27,15 @@ import {
+   requireThreadEnvironment,
+   requireThreadEnvironmentAllowingDestroyed,
+ } from "../services/lib/entity-lookup.js";
++import { queueChildThreadNeedsAttentionNotificationBestEffort } from "../services/threads/child-thread-notifications.js";
++import {
++  evaluateInteractionApprovalHooks,
++  hasInteractionApprovalHooks,
++} from "../services/interactions/approval-hooks.js";
++import {
++  canAutoApproveInFullMode,
++  getActiveThreadPermissionModeOverride,
++} from "../services/threads/thread-permission-override.js";
+ import { requireAuthenticatedDaemonSession } from "./session-state.js";
+ 
+ function sessionHostThreadExists(
+@@ -99,8 +122,116 @@ export function registerInternalInteractiveRequestRoutes(
+         );
+       }
+ 
++      let interactionToRegister = payload.interaction;
++
++      if (isApprovalPendingInteractionPayload(payload.interaction.payload)) {
++        const existingProviderInteraction =
++          getPendingInteractionByProviderRequest(deps.db, {
++            providerId: payload.interaction.providerId,
++            providerThreadId: payload.interaction.providerThreadId,
++            providerRequestId: payload.interaction.providerRequestId,
++          });
++        const thread =
++          existingProviderInteraction === null
++            ? getThread(deps.db, payload.interaction.threadId)
++            : null;
++        if (thread && thread.deletedAt === null) {
++          const livePermissionModeOverride =
++            getActiveThreadPermissionModeOverride(deps.db, thread.id);
++          if (
++            livePermissionModeOverride === "full" &&
++            canAutoApproveInFullMode(payload.interaction.payload)
++          ) {
++            const autoRegistered =
++              deps.pendingInteractions.registerAndAutoResolvePendingInteraction(
++                {
++                  interaction: payload.interaction,
++                  resolution: {
++                    decision: "allow_once",
++                    grantedPermissions: null,
++                  },
++                },
++              );
++            if (autoRegistered.outcome === "rejected") {
++              return context.json({
++                outcome: "rejected",
++                reason: autoRegistered.reason,
++              });
++            }
++            return context.json({
++              outcome: autoRegistered.outcome,
++              interactionId: autoRegistered.interaction.id,
++              status: autoRegistered.interaction.status,
++            });
++          }
++
++          if (hasInteractionApprovalHooks()) {
++            const hookDecision = await evaluateInteractionApprovalHooks(deps, {
++              thread,
++              environment,
++              providerId: payload.interaction.providerId,
++              turnId: payload.interaction.turnId,
++              payload: payload.interaction.payload,
++            });
++            if (
++              hookDecision.action === "allow_once" ||
++              hookDecision.action === "deny"
++            ) {
++              const resolution =
++                hookDecision.action === "allow_once"
++                  ? ({
++                      decision: "allow_once",
++                      grantedPermissions: null,
++                    } as const)
++                  : ({
++                      decision: "deny",
++                      ...(hookDecision.reason !== null
++                        ? { reason: hookDecision.reason }
++                        : {}),
++                    } as const);
++              const autoRegistered =
++                deps.pendingInteractions.registerAndAutoResolvePendingInteraction(
++                  {
++                    interaction: payload.interaction,
++                    resolution,
++                  },
++                );
++              if (autoRegistered.outcome === "rejected") {
++                return context.json({
++                  outcome: "rejected",
++                  reason: autoRegistered.reason,
++                });
++              }
++              return context.json({
++                outcome: autoRegistered.outcome,
++                interactionId: autoRegistered.interaction.id,
++                status: autoRegistered.interaction.status,
++              });
++            }
++            if (hookDecision.reason !== null) {
++              const trimmedHookReason = hookDecision.reason.trim();
++              if (trimmedHookReason.length > 0) {
++                const baseReason =
++                  payload.interaction.payload.reason?.trim() ?? "";
++                const reviewerNote = `Auto-reviewer: ${trimmedHookReason}`;
++                interactionToRegister = {
++                  ...payload.interaction,
++                  payload: {
++                    ...payload.interaction.payload,
++                    reason:
++                      baseReason.length > 0
++                        ? `${baseReason} — ${reviewerNote}`
++                        : reviewerNote,
++                  },
++                };
++              }
++            }
++          }
++        }
++      }
++
+       const registered = deps.pendingInteractions.registerPendingInteraction({
+-        interaction: payload.interaction,
++        interaction: interactionToRegister,
+       });
+       if (registered.outcome === "rejected") {
+         return context.json({
+diff --git a/apps/server/src/routes/threads/base.ts b/apps/server/src/routes/threads/base.ts
+index 85eac72ac99e10ed034bd8d4836407d705c36ced..e403e83ebac6030820b454c20b2df5a18b506460 100644
+--- a/apps/server/src/routes/threads/base.ts
++++ b/apps/server/src/routes/threads/base.ts
+@@ -71,6 +71,12 @@ import {
+ import { assertValidParentThread } from "../../services/threads/thread-parent.js";
+ import { handleThreadOwnershipChange } from "../../services/threads/thread-ownership.js";
+ import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
++import { resolveValidatedThreadPermissionModeOverride } from "../../services/threads/thread-execution-plan.js";
++import {
++  clearThreadPermissionModeOverride,
++  reconcilePendingApprovalsForPermissionMode,
++  setThreadPermissionModeOverride,
++} from "../../services/threads/thread-permission-override.js";
+ import { applyThreadSessionOptionPatch } from "../../services/threads/thread-session-options.js";
+ import { emitPluginThreadDeleted } from "../../services/plugins/plugin-thread-events.js";
+ 
+@@ -469,6 +475,32 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
+       });
+     }
+ 
++    if (payload.permissionMode !== undefined) {
++      const effectivePermissionMode =
++        resolveValidatedThreadPermissionModeOverride(deps, {
++          thread,
++          permissionMode: payload.permissionMode,
++        });
++      setThreadPermissionModeOverride(
++        deps.db,
++        thread.id,
++        effectivePermissionMode,
++      );
++      void reconcilePendingApprovalsForPermissionMode(deps, {
++        thread,
++        permissionMode: effectivePermissionMode,
++      }).catch((error: unknown) => {
++        deps.logger.warn(
++          {
++            err: error,
++            threadId: thread.id,
++            permissionMode: effectivePermissionMode,
++          },
++          "Failed to reconcile pending approvals after permission mode update",
++        );
++      });
++    }
++
+     if (payload.sessionOptions !== undefined) {
+       applyThreadSessionOptionPatch(deps, {
+         thread,
+@@ -541,6 +573,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
+       const deleted = getThread(deps.db, dependent.id);
+       if (!deleted) continue;
+       if (dependent.deletedAt === null) emitPluginThreadDeleted(deleted);
++      clearThreadPermissionModeOverride(deleted.id);
+       cancelAbandonedProviderCreations(deps, deleted.id);
+       deps.terminalSessions.closeDeletedThreadTerminals({
+         threadId: deleted.id,
+diff --git a/apps/server/src/services/interactions/approval-hooks.ts b/apps/server/src/services/interactions/approval-hooks.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..15858aa4d734e997831bab719b90fa072dcbc248
+--- /dev/null
++++ b/apps/server/src/services/interactions/approval-hooks.ts
+@@ -0,0 +1,250 @@
++import type {
++  ApprovalPendingInteractionPayload,
++  PermissionMode,
++  Thread,
++} from "@bb/domain";
++import type {
++  InteractionApprovalHookContext,
++  InteractionApprovalHookDecision,
++} from "@get-bb/plugin-sdk";
++import { z } from "zod";
++import type { AppDeps } from "../../types.js";
++import { pluginHookProvider } from "../plugins/plugin-hook-registry.js";
++import { resolveExistingThreadPermissionMode } from "../threads/thread-execution-plan.js";
++import { toThreadResponseFromThread } from "../threads/thread-runtime-display.js";
++
++export const DEFAULT_APPROVAL_HOOK_TIMEOUT_MS = 45_000;
++
++const interactionApprovalHookDecisionSchema = z.discriminatedUnion("action", [
++  z.object({
++    action: z.literal("allow_once"),
++    reason: z.string().min(1).max(2000).optional(),
++  }),
++  z.object({
++    action: z.literal("deny"),
++    reason: z.string().min(1).max(2000).optional(),
++  }),
++  z.object({
++    action: z.literal("ask_user"),
++    reason: z.string().min(1).max(2000).optional(),
++  }),
++]);
++
++export type ApprovalHookEvaluationResult =
++  | {
++      readonly action: "allow_once";
++      readonly pluginId: string;
++      readonly reason: string | null;
++    }
++  | {
++      readonly action: "deny";
++      readonly pluginId: string;
++      readonly reason: string | null;
++    }
++  | {
++      readonly action: "ask_user";
++      readonly pluginId: string | null;
++      readonly reason: string | null;
++    };
++
++export interface EvaluateInteractionApprovalHooksArgs {
++  readonly thread: Thread;
++  readonly environment: { readonly id: string; readonly path: string | null };
++  readonly providerId: string;
++  readonly turnId: string;
++  readonly payload: ApprovalPendingInteractionPayload;
++  readonly timeoutMs?: number;
++}
++
++export function hasInteractionApprovalHooks(): boolean {
++  const provider = pluginHookProvider();
++  return (
++    provider !== undefined &&
++    provider.listHooks("interaction.approval").length > 0
++  );
++}
++
++async function runWithTimeout<T>(
++  run: (signal: AbortSignal) => Promise<T>,
++  timeoutMs: number,
++): Promise<{ ok: true; value: T } | { ok: false; error: Error }> {
++  const controller = new AbortController();
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  const timeoutPromise = new Promise<{ ok: false; error: Error }>((resolve) => {
++    timer = setTimeout(() => {
++      controller.abort();
++      resolve({
++        ok: false,
++        error: new Error(
++          `interaction.approval hook timed out after ${timeoutMs}ms`,
++        ),
++      });
++    }, timeoutMs);
++    timer.unref?.();
++  });
++
++  try {
++    const valuePromise = Promise.resolve()
++      .then(() => run(controller.signal))
++      .then(
++        (value): { ok: true; value: T } => ({ ok: true, value }),
++        (error: unknown): { ok: false; error: Error } => ({
++          ok: false,
++          error: error instanceof Error ? error : new Error(String(error)),
++        }),
++      );
++    return await Promise.race([valuePromise, timeoutPromise]);
++  } finally {
++    if (timer !== undefined) {
++      clearTimeout(timer);
++    }
++  }
++}
++
++export async function evaluateInteractionApprovalHooks(
++  deps: AppDeps,
++  args: EvaluateInteractionApprovalHooksArgs,
++): Promise<ApprovalHookEvaluationResult> {
++  const provider = pluginHookProvider();
++  if (provider === undefined) {
++    return { action: "ask_user", pluginId: null, reason: null };
++  }
++  const hooks = provider.listHooks("interaction.approval");
++  if (hooks.length === 0) {
++    return { action: "ask_user", pluginId: null, reason: null };
++  }
++
++  const threadResponse = toThreadResponseFromThread(deps, {
++    thread: args.thread,
++  });
++  const permissionMode: PermissionMode = resolveExistingThreadPermissionMode(
++    deps,
++    args.thread.id,
++  );
++  const timeoutMs = args.timeoutMs ?? DEFAULT_APPROVAL_HOOK_TIMEOUT_MS;
++
++  let allowDecision: { pluginId: string; reason: string | null } | null = null;
++
++  for (const hook of hooks) {
++    const invocation = await provider.invokeHook(
++      hook,
++      "interaction.approval hook",
++      () =>
++        runWithTimeout<InteractionApprovalHookDecision>((signal) => {
++          const context: InteractionApprovalHookContext = {
++            thread: threadResponse,
++            projectId: args.thread.projectId,
++            environmentId: args.environment.id,
++            cwd: args.environment.path ?? "",
++            providerId: args.providerId,
++            turnId: args.turnId,
++            permissionMode,
++            payload: args.payload,
++            signal,
++          };
++          return Promise.resolve(hook.handler(context));
++        }, timeoutMs),
++    );
++
++    if (!invocation.ok) {
++      deps.logger.warn(
++        {
++          pluginId: hook.pluginId,
++          threadId: args.thread.id,
++          error: invocation.error,
++        },
++        "interaction.approval hook invocation failed; falling back to ask_user",
++      );
++      return {
++        action: "ask_user",
++        pluginId: hook.pluginId,
++        reason: invocation.error,
++      };
++    }
++
++    if (!invocation.value.ok) {
++      deps.logger.warn(
++        {
++          pluginId: hook.pluginId,
++          threadId: args.thread.id,
++          err: invocation.value.error,
++        },
++        "interaction.approval hook threw or timed out; falling back to ask_user",
++      );
++      return {
++        action: "ask_user",
++        pluginId: hook.pluginId,
++        reason: invocation.value.error.message,
++      };
++    }
++
++    const parsed = interactionApprovalHookDecisionSchema.safeParse(
++      invocation.value.value,
++    );
++    if (!parsed.success) {
++      deps.logger.warn(
++        {
++          pluginId: hook.pluginId,
++          threadId: args.thread.id,
++          issues: parsed.error.issues,
++        },
++        "interaction.approval hook returned invalid decision; falling back to ask_user",
++      );
++      return {
++        action: "ask_user",
++        pluginId: hook.pluginId,
++        reason: "Invalid interaction.approval hook decision",
++      };
++    }
++
++    const decision = parsed.data;
++    if (decision.action === "deny") {
++      if (!args.payload.availableDecisions.includes("deny")) {
++        return {
++          action: "ask_user",
++          pluginId: hook.pluginId,
++          reason: decision.reason ?? null,
++        };
++      }
++      return {
++        action: "deny",
++        pluginId: hook.pluginId,
++        reason: decision.reason ?? null,
++      };
++    }
++
++    if (decision.action === "ask_user") {
++      return {
++        action: "ask_user",
++        pluginId: hook.pluginId,
++        reason: decision.reason ?? null,
++      };
++    }
++
++    if (decision.action === "allow_once") {
++      if (!args.payload.availableDecisions.includes("allow_once")) {
++        return {
++          action: "ask_user",
++          pluginId: hook.pluginId,
++          reason: decision.reason ?? null,
++        };
++      }
++      if (allowDecision === null) {
++        allowDecision = {
++          pluginId: hook.pluginId,
++          reason: decision.reason ?? null,
++        };
++      }
++    }
++  }
++
++  if (allowDecision !== null) {
++    return {
++      action: "allow_once",
++      pluginId: allowDecision.pluginId,
++      reason: allowDecision.reason,
++    };
++  }
++
++  return { action: "ask_user", pluginId: null, reason: null };
++}
+diff --git a/apps/server/src/services/interactions/pending-interactions.ts b/apps/server/src/services/interactions/pending-interactions.ts
+index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a70882dd8 100644
+--- a/apps/server/src/services/interactions/pending-interactions.ts
++++ b/apps/server/src/services/interactions/pending-interactions.ts
+@@ -1,7 +1,6 @@
+ import type { ServerBridgeRuntime } from "../providers/server-bridge-runtime.js";
+ import {
+   createPendingInteraction,
+-  getActivePendingInteractionForThread,
+   hasTurnBoundActivePendingInteractionForThread,
+   getEnvironment,
+   getPendingInteraction,
+@@ -345,7 +344,10 @@ function buildInteractionChangeMetadata({
+   }
+   return {
+     hasPendingInteraction:
+-      getActivePendingInteractionForThread(db, threadId) !== null,
++      listPendingInteractionsByThread(db, {
++        threadId,
++        statuses: ["pending"],
++      }).length > 0,
+     projectId: thread.projectId,
+   };
+ }
+@@ -369,6 +371,7 @@ export class PendingInteractionLifecycle {
+   private readonly pluginWaiters = new Map<string, PluginInteractionWaiter>();
+   private readonly answersAwaitingDaemon = new Set<string>();
+   private readonly redeliveredAnswers = new Set<string>();
++  private readonly autoResolvedInteractionIds = new Set<string>();
+   private pluginDirectory: PendingInteractionPluginDirectory | null = null;
+   private started = false;
+   private interactionSettledListener: ThreadInteractionSettledListener | null =
+@@ -423,6 +426,8 @@ export class PendingInteractionLifecycle {
+         threadId,
+         statuses: ["pending", "resolving"],
+       }),
++    ).filter(
++      (interaction) => !this.autoResolvedInteractionIds.has(interaction.id),
+     );
+   }
+ 
+@@ -536,6 +541,150 @@ export class PendingInteractionLifecycle {
+       : { outcome: "created", interaction: registered.interaction };
+   }
+ 
++  registerAndAutoResolvePendingInteraction(args: {
++    interaction: PendingInteractionCreate;
++    resolution: PendingInteractionResolution;
++  }): RegisterPendingInteractionResult {
++    const { interaction } = args;
++    const thread = getThread(this.deps.db, interaction.threadId);
++    if (!thread || thread.deletedAt !== null) {
++      return {
++        outcome: "rejected",
++        reason: "Thread does not exist",
++      };
++    }
++    if (thread.providerId !== interaction.providerId) {
++      return {
++        outcome: "rejected",
++        reason: `Thread ${interaction.threadId} belongs to provider ${thread.providerId}, not ${interaction.providerId}`,
++      };
++    }
++    if (
++      hasStoredTurnCompleted(this.deps.db, {
++        threadId: interaction.threadId,
++        turnId: interaction.turnId,
++      })
++    ) {
++      return {
++        outcome: "rejected",
++        reason: `Turn ${interaction.turnId} already ended`,
++      };
++    }
++    const unsupportedReason = getUnsupportedPendingInteractionReason(
++      interaction,
++      this.pluginDirectory,
++    );
++    if (unsupportedReason) {
++      return {
++        outcome: "rejected",
++        reason: unsupportedReason,
++      };
++    }
++
++    if (!thread.environmentId) {
++      throwThreadEnvironmentUnavailable(
++        threadEnvironmentUnavailableDetails("never_attached", null),
++      );
++    }
++    const environment = getEnvironment(this.deps.db, thread.environmentId);
++    if (!environment) {
++      throwThreadEnvironmentUnavailable(
++        threadEnvironmentUnavailableDetails("destroyed", null),
++      );
++    }
++    requireConnectedHostSession(this.deps, environment.hostId);
++
++    const payload = JSON.stringify(interaction.payload);
++    const resolutionJson = JSON.stringify(args.resolution);
++    const registered = this.deps.db.transaction((tx) => {
++      const existing = getPendingInteractionByProviderRequest(tx, {
++        providerId: interaction.providerId,
++        providerThreadId: interaction.providerThreadId,
++        providerRequestId: interaction.providerRequestId,
++      });
++      if (existing) {
++        if (existing.status !== "pending" && existing.status !== "resolving") {
++          return {
++            outcome: "rejected" as const,
++            reason: `Provider request ${interaction.providerRequestId} was already handled and cannot be reused`,
++          };
++        }
++        if (existing.payload !== payload) {
++          return {
++            outcome: "rejected" as const,
++            reason: `Provider request ${interaction.providerRequestId} is already awaiting a different interaction payload`,
++          };
++        }
++
++        if (existing.status === "pending") {
++          validatePendingInteractionResolution(
++            toPendingInteraction(existing),
++            args.resolution,
++          );
++          const resolving = setPendingInteractionResolving(tx, {
++            id: existing.id,
++            resolution: resolutionJson,
++          });
++          return {
++            outcome: "existing" as const,
++            shouldDispatch: resolving !== null,
++            row: resolving ?? existing,
++          };
++        }
++
++        return {
++          outcome: "existing" as const,
++          shouldDispatch: false,
++          row: existing,
++        };
++      }
++
++      const created = createPendingInteraction(tx, {
++        threadId: interaction.threadId,
++        turnId: interaction.turnId,
++        originKind: "provider",
++        providerId: interaction.providerId,
++        providerThreadId: interaction.providerThreadId,
++        providerRequestId: interaction.providerRequestId,
++        payload,
++        expiresAt: null,
++      });
++      validatePendingInteractionResolution(
++        toPendingInteraction(created),
++        args.resolution,
++      );
++      const resolving = setPendingInteractionResolving(tx, {
++        id: created.id,
++        resolution: resolutionJson,
++      });
++      return {
++        outcome: "created" as const,
++        shouldDispatch: resolving !== null,
++        row: resolving ?? created,
++      };
++    });
++
++    if (registered.outcome === "rejected") {
++      return registered;
++    }
++
++    const resolvedInteraction = toPendingInteraction(registered.row);
++    if (registered.shouldDispatch) {
++      this.autoResolvedInteractionIds.add(resolvedInteraction.id);
++      const command = buildInteractiveResolveCommand({
++        environmentId: environment.id,
++        interaction: resolvedInteraction,
++        resolution: args.resolution,
++      });
++      this.startInteractiveResolveCommand(command, environment.hostId);
++    }
++
++    return {
++      outcome: registered.outcome,
++      interaction: resolvedInteraction,
++    };
++  }
++
+   requestPluginInteraction(
+     args: RequestPluginInteractionArgs,
+   ): Promise<PluginInteractionResult> {
+@@ -863,6 +1012,10 @@ export class PendingInteractionLifecycle {
+     }
+ 
+     const interaction = toPendingInteraction(updated);
++    if (this.autoResolvedInteractionIds.delete(interaction.id)) {
++      this.notifyInteractionSettled(interaction.threadId);
++      return interaction;
++    }
+     this.settleInteractionTerminalStateInTransaction(deps, interaction);
+     return interaction;
+   }
+@@ -880,6 +1033,13 @@ export class PendingInteractionLifecycle {
+     }
+ 
+     const interaction = toPendingInteraction(updated);
++    if (this.autoResolvedInteractionIds.delete(interaction.id)) {
++      queueMicrotask(() =>
++        this.endProviderWaitForInterruptedInteraction(interaction),
++      );
++      this.notifyInteractionSettled(interaction.threadId);
++      return interaction;
++    }
+     this.settleInteractionTerminalStateInTransaction(deps, interaction);
+     return interaction;
+   }
+@@ -996,6 +1156,11 @@ export class PendingInteractionLifecycle {
+       this.settleInterruptedPluginWaiter(interaction);
+     }
+     for (const interaction of interactions) {
++      if (this.autoResolvedInteractionIds.delete(interaction.id)) {
++        this.endProviderWaitForInterruptedInteraction(interaction);
++        this.notifyInteractionSettled(interaction.threadId);
++        continue;
++      }
+       this.settleInteractionTerminalState(interaction);
+     }
+     return interactions;
+@@ -1007,6 +1172,13 @@ export class PendingInteractionLifecycle {
+   ): PendingInteraction[] {
+     const interactions = rows.map(toPendingInteraction);
+     for (const interaction of interactions) {
++      if (this.autoResolvedInteractionIds.delete(interaction.id)) {
++        queueMicrotask(() =>
++          this.endProviderWaitForInterruptedInteraction(interaction),
++        );
++        this.notifyInteractionSettled(interaction.threadId);
++        continue;
++      }
+       this.settleInteractionTerminalStateInTransaction(deps, interaction);
+     }
+     for (const interaction of interactions) {
+diff --git a/apps/server/src/services/plugins/plugin-api.ts b/apps/server/src/services/plugins/plugin-api.ts
+index 41d034d73ec6ad08618f585d882c1ed8b00f2f87..55dba00afb08a606c57a760460c4ac01f521e031 100644
+--- a/apps/server/src/services/plugins/plugin-api.ts
++++ b/apps/server/src/services/plugins/plugin-api.ts
+@@ -671,6 +671,7 @@ export function createPluginApi(options: {
+   const hooks: PluginHookRecords = {
+     "message.dispatch": null,
+     "thread.delete_finalize": null,
++    "interaction.approval": null,
+   };
+   const environmentCompositions = new Map<
+     string,
+@@ -1276,12 +1277,9 @@ export function createPluginApi(options: {
+     },
+     async recheck(hook) {
+       assertLive();
+-      // `thread.delete_finalize` is asked again on every purge pass, so only
+-      // `message.dispatch` has a re-attempt to schedule. Resolves on
+-      // SCHEDULING. The walk runs on a later macrotask, and the caller is not
+-      // the one it reports to — a failed re-attempt lands on the row it
+-      // failed, like every other background drain.
+-      if (hook === "message.dispatch") requestQueueDrain();
++      if (hook === "message.dispatch") {
++        requestQueueDrain();
++      }
+     },
+   };
+ 
+diff --git a/apps/server/src/services/threads/thread-commands.ts b/apps/server/src/services/threads/thread-commands.ts
+index 33f85d4bb4fc47c80cc199f65669e164881388e3..059b55621fdbf077fc3bd060040875dc769898df 100644
+--- a/apps/server/src/services/threads/thread-commands.ts
++++ b/apps/server/src/services/threads/thread-commands.ts
+@@ -46,6 +46,7 @@ import {
+   type ExistingThreadExecutionInputRequest,
+ } from "./thread-execution-plan.js";
+ import { clampPermissionModeToHost } from "../hosts/permission-ceiling.js";
++import { hasInteractionApprovalHooks } from "../interactions/approval-hooks.js";
+ import type { ProviderRegistryService } from "../providers/provider-registry.js";
+ import { resolveProviderPlanCommand } from "../providers/provider-plan-command.js";
+ import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
+@@ -214,6 +215,14 @@ function toRuntimeExecutionOptions(
+           permissionMode: args.execution.permissionMode,
+           providerId: args.providerId,
+         });
++  const delegateAutoToApprovalHook =
++    permissionMode === "auto" &&
++    (hasInteractionApprovalHooks() ||
++      args.providerId === "pi" ||
++      args.providerId.startsWith("acp-"));
++  const runtimePermissionMode = delegateAutoToApprovalHook
++    ? "accept-edits"
++    : permissionMode;
+   const promptMode = resolvePromptMode(args.deps.providerRegistry, {
+     input: args.input,
+     providerId: args.providerId,
+@@ -223,7 +232,7 @@ function toRuntimeExecutionOptions(
+       threadId: args.threadId,
+       projectId: args.projectId,
+       model: args.execution.model,
+-      permissionMode,
++      permissionMode: runtimePermissionMode,
+       ...(promptMode !== undefined ? { promptMode } : {}),
+     }) ?? {};
+   const sessionOptions = resolvePendingThreadSessionOptions(
+@@ -264,16 +273,16 @@ function toRuntimeExecutionOptions(
+     ...(Object.keys(sessionOptions).length > 0 ? { sessionOptions } : {}),
+     providerOptions,
+   };
+-  if (permissionMode === "full") {
++  if (runtimePermissionMode === "full") {
+     return {
+       ...base,
+-      permissionMode,
++      permissionMode: runtimePermissionMode,
+       permissionScope: "full",
+       approvalReviewer: null,
+       permissionEscalation: null,
+     };
+   }
+-  if (permissionMode === "auto") {
++  if (runtimePermissionMode === "auto") {
+     return {
+       ...base,
+       permissionMode: "auto",
+@@ -287,7 +296,9 @@ function toRuntimeExecutionOptions(
+     permissionMode: "accept-edits",
+     permissionScope: "workspace",
+     approvalReviewer: "user",
+-    permissionEscalation: args.permissionEscalation,
++    permissionEscalation: delegateAutoToApprovalHook
++      ? "ask"
++      : args.permissionEscalation,
+   };
+ }
+ 
+diff --git a/apps/server/src/services/threads/thread-execution-plan.ts b/apps/server/src/services/threads/thread-execution-plan.ts
+index 3acac18fae91d90d2078d4203038ca773f07e0e0..aa3bc2f781ca1ee9538b639d48e0e7a9db9d5e2c 100644
+--- a/apps/server/src/services/threads/thread-execution-plan.ts
++++ b/apps/server/src/services/threads/thread-execution-plan.ts
+@@ -27,6 +27,7 @@ import {
+   type ThreadExecutionDefaults,
+ } from "./thread-default-policy.js";
+ import { getLastExecutionOptions } from "./thread-events.js";
++import { getActiveThreadPermissionModeOverride } from "./thread-permission-override.js";
+ import { toThreadQueuedMessage } from "./thread-queued-messages.js";
+ import { getSupportedReasoningLevelsForProvider } from "./thread-reasoning-policy.js";
+ 
+@@ -109,10 +110,15 @@ function resolveThreadPermissionMode(
+   deps: Pick<AppDeps, "db" | "providerRegistry">,
+   args: ResolveThreadPermissionModeArgs,
+ ): PermissionMode {
++  const liveOverride = getActiveThreadPermissionModeOverride(
++    deps.db,
++    args.thread.id,
++  );
+   const permissionMode = clampPermissionModeToHost(deps, {
+     hostId: args.hostId,
+     permissionMode:
+       args.requested ??
++      liveOverride ??
+       (args.lastExecution !== null
+         ? normalizeRecordedPermissionMode(args.lastExecution.permissionMode)
+         : args.defaults.permissionMode),
+@@ -126,6 +132,19 @@ function resolveThreadPermissionMode(
+   return permissionMode;
+ }
+ 
++export function resolveValidatedThreadPermissionModeOverride(
++  deps: Pick<AppDeps, "db" | "providerRegistry">,
++  args: { thread: Thread; permissionMode: PermissionMode },
++): PermissionMode {
++  return resolveThreadPermissionMode(deps, {
++    defaults: loadThreadExecutionDefaults(deps, args.thread),
++    hostId: resolveEnvironmentHostId(deps, args.thread.environmentId),
++    lastExecution: getStoredThreadExecutionOptions(deps, args.thread),
++    requested: args.permissionMode,
++    thread: args.thread,
++  });
++}
++
+ export function resolveExistingThreadPermissionMode(
+   deps: Pick<AppDeps, "db" | "providerRegistry">,
+   threadId: string,
+diff --git a/apps/server/src/services/threads/thread-permission-override.ts b/apps/server/src/services/threads/thread-permission-override.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fc6ab6a9f164a683fce011d7964a476d6c767b5
+--- /dev/null
++++ b/apps/server/src/services/threads/thread-permission-override.ts
+@@ -0,0 +1,210 @@
++import {
++  getEnvironment,
++  getLastStoredTurnRequestEvent,
++  type DbConnection,
++} from "@bb/db";
++import {
++  isApprovalPendingInteractionPayload,
++  type ApprovalPendingInteractionPayload,
++  type PermissionMode,
++  type Thread,
++} from "@bb/domain";
++import type { AppDeps } from "../../types.js";
++import {
++  evaluateInteractionApprovalHooks,
++  hasInteractionApprovalHooks,
++} from "../interactions/approval-hooks.js";
++
++interface LivePermissionModeOverride {
++  readonly permissionMode: PermissionMode;
++  readonly baseSequence: number;
++}
++
++const threadPermissionModeOverrides = new Map<
++  string,
++  LivePermissionModeOverride
++>();
++
++export function getActiveThreadPermissionModeOverride(
++  db: DbConnection,
++  threadId: string,
++): PermissionMode | null {
++  const entry = threadPermissionModeOverrides.get(threadId);
++  if (!entry) {
++    return null;
++  }
++  const latestSequence =
++    getLastStoredTurnRequestEvent(db, threadId)?.sequence ?? 0;
++  if (latestSequence > entry.baseSequence) {
++    threadPermissionModeOverrides.delete(threadId);
++    return null;
++  }
++  return entry.permissionMode;
++}
++
++export function setThreadPermissionModeOverride(
++  db: DbConnection,
++  threadId: string,
++  permissionMode: PermissionMode,
++): void {
++  const baseSequence =
++    getLastStoredTurnRequestEvent(db, threadId)?.sequence ?? 0;
++  threadPermissionModeOverrides.set(threadId, {
++    permissionMode,
++    baseSequence,
++  });
++}
++
++export function clearThreadPermissionModeOverride(threadId: string): void {
++  threadPermissionModeOverrides.delete(threadId);
++}
++
++export function canAutoApproveInFullMode(
++  payload: ApprovalPendingInteractionPayload,
++): boolean {
++  return (
++    payload.subject.kind !== "plan" &&
++    payload.subject.kind !== "permission_grant" &&
++    payload.availableDecisions.includes("allow_once")
++  );
++}
++
++export async function reconcilePendingApprovalsForPermissionMode(
++  deps: AppDeps,
++  args: { thread: Thread; permissionMode: PermissionMode },
++): Promise<void> {
++  const { thread, permissionMode } = args;
++  if (permissionMode !== "full" && permissionMode !== "auto") {
++    return;
++  }
++  if (permissionMode === "auto" && !hasInteractionApprovalHooks()) {
++    return;
++  }
++
++  const pending = deps.pendingInteractions
++    .listPendingThreadInteractions(thread.id)
++    .filter(
++      (interaction) =>
++        interaction.status === "pending" &&
++        isApprovalPendingInteractionPayload(interaction.payload),
++    );
++  if (pending.length === 0) {
++    return;
++  }
++
++  if (permissionMode === "full") {
++    for (const interaction of pending) {
++      if (!isApprovalPendingInteractionPayload(interaction.payload)) {
++        continue;
++      }
++      if (!canAutoApproveInFullMode(interaction.payload)) {
++        continue;
++      }
++      try {
++        deps.pendingInteractions.resolvePendingInteraction({
++          threadId: thread.id,
++          interactionId: interaction.id,
++          resolution: {
++            decision: "allow_once",
++            grantedPermissions: null,
++          },
++        });
++      } catch (error) {
++        deps.logger.debug(
++          {
++            err: error,
++            threadId: thread.id,
++            interactionId: interaction.id,
++          },
++          "Skipped full-mode reconciliation for pending interaction",
++        );
++      }
++    }
++    return;
++  }
++
++  const environment =
++    thread.environmentId !== null
++      ? getEnvironment(deps.db, thread.environmentId)
++      : null;
++  if (!environment) {
++    return;
++  }
++
++  for (const interaction of pending) {
++    if (!isApprovalPendingInteractionPayload(interaction.payload)) {
++      continue;
++    }
++    const activeMode = getActiveThreadPermissionModeOverride(
++      deps.db,
++      thread.id,
++    );
++    if (activeMode !== "auto") {
++      return;
++    }
++
++    const hookDecision = await evaluateInteractionApprovalHooks(deps, {
++      thread,
++      environment,
++      providerId: thread.providerId,
++      turnId: interaction.turnId ?? "",
++      payload: interaction.payload,
++    });
++
++    if (
++      getActiveThreadPermissionModeOverride(deps.db, thread.id) !== "auto"
++    ) {
++      return;
++    }
++
++    if (
++      hookDecision.action === "allow_once" &&
++      interaction.payload.availableDecisions.includes("allow_once")
++    ) {
++      try {
++        deps.pendingInteractions.resolvePendingInteraction({
++          threadId: thread.id,
++          interactionId: interaction.id,
++          resolution: {
++            decision: "allow_once",
++            grantedPermissions: null,
++          },
++        });
++      } catch (error) {
++        deps.logger.debug(
++          {
++            err: error,
++            threadId: thread.id,
++            interactionId: interaction.id,
++          },
++          "Skipped auto-mode allow reconciliation for pending interaction",
++        );
++      }
++    } else if (
++      hookDecision.action === "deny" &&
++      interaction.payload.availableDecisions.includes("deny")
++    ) {
++      try {
++        deps.pendingInteractions.resolvePendingInteraction({
++          threadId: thread.id,
++          interactionId: interaction.id,
++          resolution: {
++            decision: "deny",
++            ...(hookDecision.reason !== null
++              ? { reason: hookDecision.reason }
++              : {}),
++          },
++        });
++      } catch (error) {
++        deps.logger.debug(
++          {
++            err: error,
++            threadId: thread.id,
++            interactionId: interaction.id,
++          },
++          "Skipped auto-mode deny reconciliation for pending interaction",
++        );
++      }
++    }
++  }
++}
+diff --git a/apps/server/test/internal/interaction-approval-hooks.test.ts b/apps/server/test/internal/interaction-approval-hooks.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cd9e4fe5935f2564ec4aea8eed59f20624c01af
+--- /dev/null
++++ b/apps/server/test/internal/interaction-approval-hooks.test.ts
+@@ -0,0 +1,632 @@
++import type { HostDaemonInteractiveRequest } from "@bb/host-daemon-contract";
++import type {
++  InteractionApprovalHookContext,
++  InteractionApprovalHookDecision,
++  PluginHookName,
++} from "@get-bb/plugin-sdk";
++import { afterEach, describe, expect, it } from "vitest";
++import {
++  invokePluginInline,
++  setPluginHookProvider,
++  type PluginHookRegistration,
++} from "../../src/services/plugins/plugin-hook-registry.js";
++import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-thread-events.js";
++import type { PluginThreadEventEmitter } from "../../src/services/plugins/plugin-service.js";
++import { buildThreadStartCommand } from "../../src/services/threads/thread-commands.js";
++import { internalAuthHeaders, waitForQueuedCommand } from "../helpers/commands.js";
++import { readJson } from "../helpers/json.js";
++import { createCommandApprovalPayload } from "../helpers/pending-interactions.js";
++import { seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
++import { withTestHarness } from "../helpers/test-app.js";
++
++function installApprovalHooks(
++  handlers: Array<{
++    pluginId: string;
++    handler: (
++      context: InteractionApprovalHookContext,
++    ) =>
++      | InteractionApprovalHookDecision
++      | Promise<InteractionApprovalHookDecision>;
++  }>,
++): void {
++  const byHook: { [K in PluginHookName]?: PluginHookRegistration<K>[] } = {
++    "interaction.approval": handlers,
++  };
++  setPluginHookProvider({
++    listHooks: (hook) => byHook[hook] ?? [],
++    invokeHook: (_registration, _label, run) => invokePluginInline(run),
++    decisionTimeoutMs: 10_000,
++  });
++}
++
++afterEach(() => {
++  setPluginHookProvider(undefined);
++  setPluginThreadEventEmitter(undefined);
++});
++
++describe("interaction.approval hooks", () => {
++  it("auto-resolves allow_once without emitting interaction.pending", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, environment, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++      seedTurnStarted(harness.deps, {
++        threadId: thread.id,
++        turnId: "turn-allow",
++      });
++
++      const pendingEvents: string[] = [];
++      const emitter: PluginThreadEventEmitter = {
++        emitEnvironmentRemoved: () => undefined,
++        emitHostDeleted: () => undefined,
++        emitTerminalInput: () => undefined,
++        emitThreadCreated: () => undefined,
++        emitThreadArchived: () => undefined,
++        emitThreadUnarchived: () => undefined,
++        emitThreadParentChanged: () => undefined,
++        emitThreadDeleted: () => undefined,
++        emitThreadRead: () => undefined,
++        emitThreadActive: () => undefined,
++        emitThreadIdle: () => undefined,
++        emitThreadFailed: () => undefined,
++        emitThreadEvents: () => undefined,
++        emitInteractionPending: (_t, interaction) => {
++          pendingEvents.push(interaction.id);
++        },
++        emitMessageQueued: () => undefined,
++        emitMessageDispatched: () => undefined,
++        emitMessageCancelled: () => undefined,
++        emitTurnFailed: () => undefined,
++      };
++      setPluginThreadEventEmitter(emitter);
++
++      const observedContexts: InteractionApprovalHookContext[] = [];
++      installApprovalHooks([
++        {
++          pluginId: "auto-reviewer",
++          handler: (context) => {
++            observedContexts.push(context);
++            return { action: "allow_once", reason: "Safe read-only command" };
++          },
++        },
++      ]);
++
++      const body: HostDaemonInteractiveRequest = {
++        sessionId: session.id,
++        interaction: {
++          threadId: thread.id,
++          turnId: "turn-allow",
++          providerId: "codex",
++          providerThreadId: "prov-thread-allow",
++          providerRequestId: "req-allow",
++          payload: createCommandApprovalPayload({
++            itemId: "item-allow",
++            reason: "Run git status",
++            command: "git status",
++            cwd: environment.path ?? "/tmp/project",
++          }),
++        },
++      };
++
++      const response = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify(body),
++        },
++      );
++
++      expect(response.status).toBe(200);
++      const result = (await readJson(response)) as {
++        outcome: string;
++        interactionId: string;
++        status: string;
++      };
++      expect(result.outcome).toBe("created");
++      expect(result.status).toBe("resolving");
++      expect(pendingEvents).toEqual([]);
++      expect(
++        harness.deps.pendingInteractions.listPendingThreadInteractions(
++          thread.id,
++        ),
++      ).toEqual([]);
++      expect(observedContexts).toHaveLength(1);
++      expect(observedContexts[0]?.providerId).toBe("codex");
++      expect(observedContexts[0]?.cwd).toBe(environment.path);
++
++      const queued = await waitForQueuedCommand(
++        harness,
++        (item) => item.command.type === "interactive.resolve",
++      );
++      expect(queued.command.type).toBe("interactive.resolve");
++      if (queued.command.type === "interactive.resolve") {
++        expect(queued.command.resolution).toEqual({
++          decision: "allow_once",
++          grantedPermissions: null,
++        });
++      }
++    });
++  });
++
++  it("auto-denies when hook returns deny and deny beats allow_once", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++      seedTurnStarted(harness.deps, {
++        threadId: thread.id,
++        turnId: "turn-deny",
++      });
++
++      installApprovalHooks([
++        {
++          pluginId: "first-allow",
++          handler: () => ({ action: "allow_once" }),
++        },
++        {
++          pluginId: "second-deny",
++          handler: () => ({
++            action: "deny",
++            reason: "Blocked destructive command",
++          }),
++        },
++      ]);
++
++      const response = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-deny",
++              providerId: "codex",
++              providerThreadId: "prov-thread-deny",
++              providerRequestId: "req-deny",
++              payload: createCommandApprovalPayload({
++                itemId: "item-deny",
++                reason: "Delete root",
++                command: "rm -rf /",
++                cwd: "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++
++      expect(response.status).toBe(200);
++      const result = (await readJson(response)) as { status: string };
++      expect(result.status).toBe("resolving");
++
++      const queued = await waitForQueuedCommand(
++        harness,
++        (item) => item.command.type === "interactive.resolve",
++      );
++      expect(queued.command.type).toBe("interactive.resolve");
++      if (queued.command.type === "interactive.resolve") {
++        expect(queued.command.resolution).toEqual({
++          decision: "deny",
++          reason: "Blocked destructive command",
++        });
++      }
++    });
++  });
++
++  it("fails safe to ask_user when hook throws", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++      seedTurnStarted(harness.deps, {
++        threadId: thread.id,
++        turnId: "turn-fallback",
++      });
++
++      installApprovalHooks([
++        {
++          pluginId: "broken-reviewer",
++          handler: () => {
++            throw new Error("judge crashed");
++          },
++        },
++      ]);
++
++      const response = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-fallback",
++              providerId: "codex",
++              providerThreadId: "prov-thread-fallback",
++              providerRequestId: "req-fallback",
++              payload: createCommandApprovalPayload({
++                itemId: "item-fallback",
++                reason: "Push changes",
++                command: "git push origin main",
++                cwd: "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++
++      expect(response.status).toBe(200);
++      const result = (await readJson(response)) as {
++        outcome: string;
++        interactionId: string;
++        status: string;
++      };
++      expect(result.outcome).toBe("created");
++      expect(result.status).toBe("pending");
++      const stored = harness.deps.pendingInteractions.getThreadInteraction({
++        threadId: thread.id,
++        interactionId: result.interactionId,
++      });
++      expect(
++        stored.payload.kind === "approval" ? stored.payload.reason : null,
++      ).toContain("Auto-reviewer: judge crashed");
++    });
++  });
++
++  it("attaches the auto-reviewer ask_user reason to the pending approval banner payload", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++      seedTurnStarted(harness.deps, {
++        threadId: thread.id,
++        turnId: "turn-ask-reason",
++      });
++
++      installApprovalHooks([
++        {
++          pluginId: "auto-reviewer",
++          handler: () => ({
++            action: "ask_user",
++            reason: "Mutating production cluster requires explicit confirmation",
++          }),
++        },
++      ]);
++
++      const response = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-ask-reason",
++              providerId: "codex",
++              providerThreadId: "prov-thread-ask-reason",
++              providerRequestId: "req-ask-reason",
++              payload: createCommandApprovalPayload({
++                itemId: "item-ask-reason",
++                reason: null,
++                command: "kubectl apply -f prod.yaml",
++                cwd: "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++
++      expect(response.status).toBe(200);
++      const result = (await readJson(response)) as {
++        outcome: string;
++        interactionId: string;
++        status: string;
++      };
++      expect(result.outcome).toBe("created");
++      expect(result.status).toBe("pending");
++      const stored = harness.deps.pendingInteractions.getThreadInteraction({
++        threadId: thread.id,
++        interactionId: result.interactionId,
++      });
++      expect(
++        stored.payload.kind === "approval" ? stored.payload.reason : null,
++      ).toBe(
++        "Needs approval — Auto-reviewer: Mutating production cluster requires explicit confirmation",
++      );
++    });
++  });
++
++  it("routes permissionMode auto to runtime accept-edits when approval hooks are active", async () => {
++    await withTestHarness(async (harness) => {
++      const { environment, project, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++
++      installApprovalHooks([
++        {
++          pluginId: "auto-reviewer",
++          handler: () => ({ action: "ask_user" }),
++        },
++      ]);
++
++      const command = await buildThreadStartCommand(harness.deps, {
++        environment,
++        execution: {
++          model: "gpt-5.4",
++          permissionMode: "auto",
++          reasoningLevel: "medium",
++          serviceTier: "default",
++          source: "client/thread/start",
++        },
++        fork: null,
++        input: [{ type: "text", text: "Check repo", mentions: [] }],
++        permissionEscalation: "ask",
++        projectId: project.id,
++        providerId: "codex",
++        requestId: "req-1",
++        syncGeneratedTitle: false,
++        thread,
++      });
++
++      expect(command.options.permissionMode).toBe("accept-edits");
++      expect(command.options.permissionScope).toBe("workspace");
++      expect(command.options.approvalReviewer).toBe("user");
++    });
++  });
++
++  it("applies mid-turn PATCH permissionMode=auto immediately to pending and subsequent approvals", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, environment, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++      seedTurnStarted(harness.deps, {
++        threadId: thread.id,
++        turnId: "turn-mid-auto",
++      });
++
++      const initPatch = await harness.app.request(
++        `/api/v1/threads/${thread.id}`,
++        {
++          method: "PATCH",
++          headers: { "content-type": "application/json" },
++          body: JSON.stringify({ permissionMode: "accept-edits" }),
++        },
++      );
++      expect(initPatch.status).toBe(200);
++
++      const seenModes: string[] = [];
++      installApprovalHooks([
++        {
++          pluginId: "auto-reviewer",
++          handler: (context) => {
++            seenModes.push(context.permissionMode);
++            if (context.permissionMode === "auto") {
++              return { action: "allow_once", reason: "Allowed in auto mode" };
++            }
++            return { action: "ask_user" };
++          },
++        },
++      ]);
++
++      const firstRes = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-mid-auto",
++              providerId: "codex",
++              providerThreadId: "prov-mid-auto",
++              providerRequestId: "req-mid-1",
++              payload: createCommandApprovalPayload({
++                itemId: "item-mid-1",
++                reason: "Run tests",
++                command: "pnpm test",
++                cwd: environment.path ?? "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++      expect(firstRes.status).toBe(200);
++      const firstBody = (await readJson(firstRes)) as {
++        interactionId: string;
++        status: string;
++      };
++      expect(firstBody.status).toBe("pending");
++
++      const patchRes = await harness.app.request(
++        `/api/v1/threads/${thread.id}`,
++        {
++          method: "PATCH",
++          headers: { "content-type": "application/json" },
++          body: JSON.stringify({ permissionMode: "auto" }),
++        },
++      );
++      expect(patchRes.status).toBe(200);
++
++      const resolvedPending = await waitForQueuedCommand(
++        harness,
++        (item) =>
++          item.command.type === "interactive.resolve" &&
++          item.command.interactionId === firstBody.interactionId,
++      );
++      expect(resolvedPending.command.type).toBe("interactive.resolve");
++      if (resolvedPending.command.type === "interactive.resolve") {
++        expect(resolvedPending.command.resolution).toEqual({
++          decision: "allow_once",
++          grantedPermissions: null,
++        });
++      }
++
++      const secondRes = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-mid-auto",
++              providerId: "codex",
++              providerThreadId: "prov-mid-auto",
++              providerRequestId: "req-mid-2",
++              payload: createCommandApprovalPayload({
++                itemId: "item-mid-2",
++                reason: "Run build",
++                command: "pnpm build",
++                cwd: environment.path ?? "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++      expect(secondRes.status).toBe(200);
++      const secondBody = (await readJson(secondRes)) as { status: string };
++      expect(secondBody.status).toBe("resolving");
++      expect(seenModes).toContain("auto");
++    });
++  });
++
++  it("applies mid-turn PATCH permissionMode=full and back to accept-edits immediately", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, environment, thread } = seedThreadFixture(harness, {
++        thread: { providerId: "codex" },
++      });
++      seedTurnStarted(harness.deps, {
++        threadId: thread.id,
++        turnId: "turn-mid-full",
++      });
++
++      const initPatch = await harness.app.request(
++        `/api/v1/threads/${thread.id}`,
++        {
++          method: "PATCH",
++          headers: { "content-type": "application/json" },
++          body: JSON.stringify({ permissionMode: "accept-edits" }),
++        },
++      );
++      expect(initPatch.status).toBe(200);
++
++      const firstRes = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-mid-full",
++              providerId: "codex",
++              providerThreadId: "prov-mid-full",
++              providerRequestId: "req-full-1",
++              payload: createCommandApprovalPayload({
++                itemId: "item-full-1",
++                reason: "Run tests",
++                command: "pnpm test",
++                cwd: environment.path ?? "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++      expect(firstRes.status).toBe(200);
++      const firstBody = (await readJson(firstRes)) as {
++        interactionId: string;
++        status: string;
++      };
++      expect(firstBody.status).toBe("pending");
++
++      const patchFull = await harness.app.request(
++        `/api/v1/threads/${thread.id}`,
++        {
++          method: "PATCH",
++          headers: { "content-type": "application/json" },
++          body: JSON.stringify({ permissionMode: "full" }),
++        },
++      );
++      expect(patchFull.status).toBe(200);
++
++      const resolvedPending = await waitForQueuedCommand(
++        harness,
++        (item) =>
++          item.command.type === "interactive.resolve" &&
++          item.command.interactionId === firstBody.interactionId,
++      );
++      expect(resolvedPending.command.type).toBe("interactive.resolve");
++
++      const secondRes = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-mid-full",
++              providerId: "codex",
++              providerThreadId: "prov-mid-full",
++              providerRequestId: "req-full-2",
++              payload: createCommandApprovalPayload({
++                itemId: "item-full-2",
++                reason: "Run lint",
++                command: "pnpm lint",
++                cwd: environment.path ?? "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++      expect(secondRes.status).toBe(200);
++      const secondBody = (await readJson(secondRes)) as { status: string };
++      expect(secondBody.status).toBe("resolving");
++
++      const patchBack = await harness.app.request(
++        `/api/v1/threads/${thread.id}`,
++        {
++          method: "PATCH",
++          headers: { "content-type": "application/json" },
++          body: JSON.stringify({ permissionMode: "accept-edits" }),
++        },
++      );
++      expect(patchBack.status).toBe(200);
++
++      const thirdRes = await harness.app.request(
++        "/internal/session/interactive-request",
++        {
++          method: "POST",
++          headers: internalAuthHeaders(harness),
++          body: JSON.stringify({
++            sessionId: session.id,
++            interaction: {
++              threadId: thread.id,
++              turnId: "turn-mid-full",
++              providerId: "codex",
++              providerThreadId: "prov-mid-full",
++              providerRequestId: "req-full-3",
++              payload: createCommandApprovalPayload({
++                itemId: "item-full-3",
++                reason: "Run deploy",
++                command: "pnpm deploy",
++                cwd: environment.path ?? "/tmp/project",
++              }),
++            },
++          } satisfies HostDaemonInteractiveRequest),
++        },
++      );
++      expect(thirdRes.status).toBe(200);
++      const thirdBody = (await readJson(thirdRes)) as { status: string };
++      expect(thirdBody.status).toBe("pending");
++    });
++  });
++});
+diff --git a/apps/server/test/services/periodic-sweeps.test.ts b/apps/server/test/services/periodic-sweeps.test.ts
+index fb129abc949841c82e466941dce66cf0726951de..5387128c8be0615a7d6180d891d277ee1b0760a6 100644
+--- a/apps/server/test/services/periodic-sweeps.test.ts
++++ b/apps/server/test/services/periodic-sweeps.test.ts
+@@ -52,12 +52,12 @@ import { defineSingleItemSweep } from "../../src/services/system/item-sweep.js";
+ type ReleaseCallback = () => void;
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
+ };
+ 
+ function installHooks(registry: HookRegistry): void {
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => registry[hook] ?? [],
+     invokeHook: async (_pluginId, _label, run) => ({
+       ok: true,
+       value: await run(),
+diff --git a/apps/server/test/services/plugins/first-party-provider-plugins.test.ts b/apps/server/test/services/plugins/first-party-provider-plugins.test.ts
+index 26f782cbc677d6cd1e26b97d4050b58209d44806..4c196c8ca19c763ccece3912b85a9fa0f480f3fd 100644
+--- a/apps/server/test/services/plugins/first-party-provider-plugins.test.ts
++++ b/apps/server/test/services/plugins/first-party-provider-plugins.test.ts
+@@ -106,7 +106,7 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
+     supportsThreadRename: false,
+     fork: "tip",
+     supportsManualCompaction: true,
+-    supportsUsage: false,
++    supportsUsage: true,
+     visibility: "installed",
+     hasLogo: true,
+   },
+@@ -308,7 +308,7 @@ describe("first-party provider plugins", () => {
+             supportsThreadRename: false,
+             supportsServiceTier: false,
+             supportsNativeUserQuestion: false,
+-            permissionModes: ["full"],
++            permissionModes: ["accept-edits", "auto", "full"],
+             supportsFork: true,
+             supportsSessionRewind: true,
+             modelCatalogScope: "workspace",
+@@ -326,7 +326,7 @@ describe("first-party provider plugins", () => {
+             supportsThreadRename: false,
+             supportsServiceTier: true,
+             supportsNativeUserQuestion: false,
+-            permissionModes: ["accept-edits", "full"],
++            permissionModes: ["accept-edits", "auto", "full"],
+             supportsFork: false,
+             supportsSessionRewind: false,
+             modelCatalogScope: "host",
+diff --git a/apps/server/test/threads/dispatch-hooks.test.ts b/apps/server/test/threads/dispatch-hooks.test.ts
+index 3920492d0ae6a2c3cc1cf5ffae76f9948d184090..6509009575ec8cfd33e5e216f1d63c50b3807c25 100644
+--- a/apps/server/test/threads/dispatch-hooks.test.ts
++++ b/apps/server/test/threads/dispatch-hooks.test.ts
+@@ -53,7 +53,9 @@ import { listEvents } from "@bb/db/testing";
+ const WORKSPACE_PATH = "/tmp/dispatch-hooks-project";
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
++} & {
++  "message.dispatch": PluginHookRegistration<"message.dispatch">[];
+ };
+ 
+ function emptyRegistry(): HookRegistry {
+@@ -64,8 +66,10 @@ function installHooks(
+   registry: HookRegistry,
+   options: { decisionTimeoutMs?: number } = {},
+ ): void {
++  const byHook: { [K in PluginHookName]?: PluginHookRegistration<K>[] } =
++    registry;
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => byHook[hook] ?? [],
+     invokeHook: (_pluginId, _label, run) => invokePluginInline(run),
+     decisionTimeoutMs: options.decisionTimeoutMs ?? 10_000,
+     isLoadingPlugins: () => false,
+diff --git a/apps/server/test/threads/dispatcher-paths.test.ts b/apps/server/test/threads/dispatcher-paths.test.ts
+index 1759adeedcc761c0cb472f8e2888d64c11827994..5b6953eb353b1cb65c6edb5c9438745086841b67 100644
+--- a/apps/server/test/threads/dispatcher-paths.test.ts
++++ b/apps/server/test/threads/dispatcher-paths.test.ts
+@@ -54,7 +54,7 @@ import { listEvents } from "@bb/db/testing";
+ const WORKSPACE_PATH = "/tmp/dispatcher-paths-project";
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
+ };
+ 
+ function installDispatchHook(
+@@ -70,7 +70,7 @@ function installDispatchHook(
+     "message.dispatch": [{ pluginId: "dispatcher-paths-test", handler }],
+   };
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => registry[hook] ?? [],
+     invokeHook: (_pluginId, _label, run) => invokePluginInline(run),
+     decisionTimeoutMs: 10_000,
+     isLoadingPlugins: () => false,
+diff --git a/apps/server/test/threads/environment-providers.test.ts b/apps/server/test/threads/environment-providers.test.ts
+index eee7e5229b917877e08b329daeb59158428c24ff..6071c3db9137a7ca1f46ef5c8c6a25298830d72d 100644
+--- a/apps/server/test/threads/environment-providers.test.ts
++++ b/apps/server/test/threads/environment-providers.test.ts
+@@ -171,7 +171,11 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
+   const environmentIntents: PluginDispatchEnvironmentIntent[] = [];
+   const registry: {
+     [K in PluginHookName]: PluginHookRegistration<K>[];
+-  } = { "message.dispatch": [], "thread.delete_finalize": [] };
++  } = {
++    "message.dispatch": [],
++    "thread.delete_finalize": [],
++    "interaction.approval": [],
++  };
+   registry["message.dispatch"].push({
+     pluginId: "observer",
+     handler: (context) => {
+@@ -181,7 +185,7 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
+     },
+   });
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => registry[hook] ?? [],
+     invokeHook: async (_pluginId, _label, run) => ({
+       ok: true,
+       value: await run(),
+diff --git a/apps/server/test/threads/queue-drain-failure.test.ts b/apps/server/test/threads/queue-drain-failure.test.ts
+index d5a41c0c3c2b187a669f7f28e5a94ad171cbe5e7..5d748e5f77bb0c4b3d4e2e1450e29281a040807c 100644
+--- a/apps/server/test/threads/queue-drain-failure.test.ts
++++ b/apps/server/test/threads/queue-drain-failure.test.ts
+@@ -43,7 +43,9 @@ import { listEvents } from "@bb/db/testing";
+ const WORKSPACE_PATH = "/tmp/queue-drain-failure-project";
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
++} & {
++  "message.dispatch": PluginHookRegistration<"message.dispatch">[];
+ };
+ 
+ function seedQueuedRow(
+@@ -388,7 +390,11 @@ describe("recordQueuedMessageDrainFailure", () => {
+         },
+       });
+       setPluginHookProvider({
+-        listHooks: (hook) => registry[hook],
++        listHooks: (hook) => {
++        const byHook: { [K in PluginHookName]?: PluginHookRegistration<K>[] } =
++          registry;
++        return byHook[hook] ?? [];
++      },
+         invokeHook: async (_pluginId, _label, run) => ({
+           ok: true,
+           value: await run(),
+@@ -444,7 +450,11 @@ describe("recordQueuedMessageDrainFailure", () => {
+           ({ action: "reject", message: "Rejected on turn start" }) as const,
+       });
+       setPluginHookProvider({
+-        listHooks: (hook) => registry[hook],
++        listHooks: (hook) => {
++        const byHook: { [K in PluginHookName]?: PluginHookRegistration<K>[] } =
++          registry;
++        return byHook[hook] ?? [];
++      },
+         invokeHook: async (_pluginId, _label, run) => ({
+           ok: true,
+           value: await run(),
+@@ -586,7 +596,11 @@ describe("a failed row's booked retry", () => {
+       },
+     });
+     setPluginHookProvider({
+-      listHooks: (hook) => registry[hook],
++      listHooks: (hook) => {
++        const byHook: { [K in PluginHookName]?: PluginHookRegistration<K>[] } =
++          registry;
++        return byHook[hook] ?? [];
++      },
+       invokeHook: async (_pluginId, _label, run) => ({
+         ok: true,
+         value: await run(),
+diff --git a/apps/server/test/threads/queued-message-update.test.ts b/apps/server/test/threads/queued-message-update.test.ts
+index 9379ec0dd153a1e4da3d9a85260c46dfb49720b6..9d25f2d245ff3345f829532e65fd6cc0b823b6de 100644
+--- a/apps/server/test/threads/queued-message-update.test.ts
++++ b/apps/server/test/threads/queued-message-update.test.ts
+@@ -41,7 +41,7 @@ const WORKSPACE_PATH = "/tmp/queued-message-update";
+ const HOUR_MS = 3_600_000;
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
+ };
+ 
+ afterEach(() => {
+@@ -64,7 +64,7 @@ function recordDispatchHookCalls(): string[][] {
+     ],
+   };
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => registry[hook] ?? [],
+     invokeHook: (_pluginId, _label, run) => invokePluginInline(run),
+     decisionTimeoutMs: 10_000,
+     isLoadingPlugins: () => false,
+diff --git a/apps/server/test/threads/requested-queue-drain.test.ts b/apps/server/test/threads/requested-queue-drain.test.ts
+index 7bf668e25ff639bc5972c33e93821d70b3ea0599..b942bfb22e1f07ed67073a86e9b2c9e177fc3be2 100644
+--- a/apps/server/test/threads/requested-queue-drain.test.ts
++++ b/apps/server/test/threads/requested-queue-drain.test.ts
+@@ -51,12 +51,16 @@ function requestPluginWake(harness: TestAppHarness): void {
+ const WORKSPACE_PATH = "/tmp/requested-drain-project";
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
++} & {
++  "message.dispatch": PluginHookRegistration<"message.dispatch">[];
+ };
+ 
+ function installHooks(registry: HookRegistry): void {
++  const byHook: { [K in PluginHookName]?: PluginHookRegistration<K>[] } =
++    registry;
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => byHook[hook] ?? [],
+     invokeHook: async (_pluginId, _label, run) => ({
+       ok: true,
+       value: await run(),
+diff --git a/apps/server/test/threads/system-notice-dispatch.test.ts b/apps/server/test/threads/system-notice-dispatch.test.ts
+index cf663f3b2e5c55e9686911be481397da86b6c5f9..7c93e44e2f1dea30b77a32da61c668d12431378f 100644
+--- a/apps/server/test/threads/system-notice-dispatch.test.ts
++++ b/apps/server/test/threads/system-notice-dispatch.test.ts
+@@ -56,7 +56,7 @@ import { listEvents } from "@bb/db/testing";
+ const WORKSPACE_PATH = "/tmp/system-notice-project";
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
+ };
+ 
+ function installDispatchHook(
+@@ -72,7 +72,7 @@ function installDispatchHook(
+     "message.dispatch": [{ pluginId: "notice-test", handler }],
+   };
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => registry[hook] ?? [],
+     invokeHook: (_pluginId, _label, run) => invokePluginInline(run),
+     decisionTimeoutMs: 10_000,
+     isLoadingPlugins: () => false,
+diff --git a/apps/server/test/threads/turn-failed-retry.test.ts b/apps/server/test/threads/turn-failed-retry.test.ts
+index b322e90e954915dd5f6b4b7307b8033b7ea29b29..3dc989dc57a087703af212bc44c915712b0e90b2 100644
+--- a/apps/server/test/threads/turn-failed-retry.test.ts
++++ b/apps/server/test/threads/turn-failed-retry.test.ts
+@@ -53,7 +53,7 @@ const WORKSPACE_PATH = "/tmp/turn-failed-project";
+ type MessageDispatchRegistration = PluginHookRegistration<"message.dispatch">;
+ 
+ type HookRegistry = {
+-  [K in PluginHookName]: PluginHookRegistration<K>[];
++  [K in PluginHookName]?: PluginHookRegistration<K>[];
+ };
+ 
+ function installHooks(
+@@ -64,7 +64,7 @@ function installHooks(
+     "thread.delete_finalize": [],
+   };
+   setPluginHookProvider({
+-    listHooks: (hook) => registry[hook],
++    listHooks: (hook) => registry[hook] ?? [],
+     invokeHook: (_pluginId, _label, run) => invokePluginInline(run),
+     decisionTimeoutMs: 10_000,
+     isLoadingPlugins: () => false,
+diff --git a/packages/domain/src/pending-interactions.ts b/packages/domain/src/pending-interactions.ts
+index ea0cc8f71e2a89c2408eefa438299d916e7a9e18..f3797be95ebf3d7645d4a50ba453951c5813969c 100644
+--- a/packages/domain/src/pending-interactions.ts
++++ b/packages/domain/src/pending-interactions.ts
+@@ -422,6 +422,7 @@ export const approvalPendingInteractionResolutionSchema = z.discriminatedUnion(
+     }),
+     z.object({
+       decision: z.literal("deny"),
++      reason: z.string().min(1).max(2000).optional(),
+     }),
+   ],
+   approvalDecisionDiscriminatorError,
+diff --git a/packages/sdk/src/areas/threads.ts b/packages/sdk/src/areas/threads.ts
+index c8e1aeb6d16178b7a06bb6fb5aaf808311534569..57b817ff52c5ed08b3e7a56fdf9c1422abffbc17 100644
+--- a/packages/sdk/src/areas/threads.ts
++++ b/packages/sdk/src/areas/threads.ts
+@@ -1038,6 +1038,7 @@ function updateJson(args: ThreadUpdateArgs): UpdateThreadRequest {
+     sectionId: args.sectionId,
+     parentThreadId: args.parentThreadId,
+     model: args.model,
++    permissionMode: args.permissionMode,
+     reasoningLevel: args.reasoningLevel,
+     sessionOptions: args.sessionOptions,
+     visibility: args.visibility,
+diff --git a/packages/server-contract/src/api/threads.ts b/packages/server-contract/src/api/threads.ts
+index 34c9d5c8d68ecf9e561e9b9eeb901113d579d674..37b53f431dea692283f5e5b68e2742ce03188a03 100644
+--- a/packages/server-contract/src/api/threads.ts
++++ b/packages/server-contract/src/api/threads.ts
+@@ -865,6 +865,7 @@ export const updateThreadRequestSchema = z
+     sectionId: z.string().min(1).nullable(),
+     parentThreadId: z.string().min(1).nullable(),
+     model: z.string().min(1).nullable(),
++    permissionMode: permissionModeInputSchema,
+     reasoningLevel: reasoningLevelSchema.nullable(),
+     sessionOptions: z.record(
+       z.string().min(1),
+@@ -881,6 +882,7 @@ export const updateThreadRequestSchema = z
+       value.sectionId !== undefined ||
+       value.parentThreadId !== undefined ||
+       value.model !== undefined ||
++      value.permissionMode !== undefined ||
+       value.reasoningLevel !== undefined ||
+       value.sessionOptions !== undefined ||
+       value.visibility !== undefined,
+diff --git a/plugins/provider-acp/src/declaration.ts b/plugins/provider-acp/src/declaration.ts
+index f67639a29e24a949a8cbf4ae9e1bd548b5fa42d3..883fc2b2e2723e4fe9feb52118b2ec4f3a74f19f 100644
+--- a/plugins/provider-acp/src/declaration.ts
++++ b/plugins/provider-acp/src/declaration.ts
+@@ -12,7 +12,7 @@ const ACP_BASE_CAPABILITIES: PluginProviderCapabilities = {
+   supportsThreadArchive: false,
+   supportsThreadRename: false,
+   fork: "none",
+-  permissionModes: ["accept-edits", "full"],
++  permissionModes: ["accept-edits", "auto", "full"],
+   reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+ };
+ 
+diff --git a/plugins/provider-claude-code/src/interactions.test.ts b/plugins/provider-claude-code/src/interactions.test.ts
+index bdff313a0cb8a5e663dce3d8a85ebbb28329fc8f..bcc8c45ee55f40f278fef74eb4893ff6e9c3c901 100644
+--- a/plugins/provider-claude-code/src/interactions.test.ts
++++ b/plugins/provider-claude-code/src/interactions.test.ts
+@@ -970,4 +970,38 @@ describe("claude-code interactive requests", () => {
+       decisionClassification: "user_temporary",
+     });
+   });
++
++  it("forwards an explicit deny reason into the Claude denial message", () => {
++    expect(
++      buildClaudeInteractiveResponse(
++        {
++          payload: {
++            kind: "approval",
++            subject: {
++              kind: "command",
++              itemId: "toolu_deny_reason",
++              command: "git push --force",
++              cwd: null,
++              actions: [],
++              sessionGrant: null,
++            },
++            reason: "Needs approval",
++            availableDecisions: ["allow_once", "deny"],
++          },
++          resolution: {
++            decision: "deny",
++            reason:
++              "Blocked force-push. Ask the user to confirm a one-time bypass before retrying.",
++          },
++        },
++        [],
++      ),
++    ).toEqual({
++      kind: "permission_request",
++      behavior: "deny",
++      message:
++        "Blocked force-push. Ask the user to confirm a one-time bypass before retrying.",
++      decisionClassification: "user_reject",
++    });
++  });
+ });
+diff --git a/plugins/provider-claude-code/src/interactions.ts b/plugins/provider-claude-code/src/interactions.ts
+index 8e15a6ba93c0c57611e96435d29a85bed8f040de..978eb88f89fda7ebf086dd8dc0cfa83977b19feb 100644
+--- a/plugins/provider-claude-code/src/interactions.ts
++++ b/plugins/provider-claude-code/src/interactions.ts
+@@ -339,9 +339,10 @@ export function buildClaudeInteractiveResponse(
+       kind: "permission_request",
+       behavior: "deny",
+       message:
+-        args.payload.subject.kind === "plan"
++        args.resolution.reason ??
++        (args.payload.subject.kind === "plan"
+           ? buildClaudePlanRejectionMessage()
+-          : "Permission request denied",
++          : "Permission request denied"),
+       decisionClassification: "user_reject",
+     };
+   }
+diff --git a/plugins/provider-codex/src/bridge/app-server-launch.test.ts b/plugins/provider-codex/src/bridge/app-server-launch.test.ts
+index c95ea0b882b190ab16ffb06993730f6734fa9b68..0294c4ed695a0859920767be4eeaa7f4b7e18a45 100644
+--- a/plugins/provider-codex/src/bridge/app-server-launch.test.ts
++++ b/plugins/provider-codex/src/bridge/app-server-launch.test.ts
+@@ -72,3 +72,40 @@ describe("Codex Account Pool isolation", () => {
+     },
+   );
+ });
++
++describe("Codex minimal runtime launch", () => {
++  it("disables remote apps, plugins, hooks, skill search, and analytics when BB_CODEX_MINIMAL_RUNTIME=1", () => {
++    const launch = resolveAppServerLaunch({
++      BB_CODEX_MINIMAL_RUNTIME: "1",
++    });
++    expect(launch).toEqual({
++      command: "codex",
++      args: [
++        "app-server",
++        "-c",
++        "features.apps=false",
++        "-c",
++        "features.plugins=false",
++        "-c",
++        "features.remote_plugin=false",
++        "-c",
++        "features.hooks=false",
++        "-c",
++        "features.skill_search=false",
++        "-c",
++        "analytics.enabled=false",
++      ],
++    });
++  });
++
++  it("combines minimal runtime flags with Account Pool routing", () => {
++    const launch = resolveAppServerLaunch({
++      BB_CODEX_MINIMAL_RUNTIME: "1",
++      CODEX_OPENAI_BASE_URL: "https://bb.example/pool/v1",
++      CODEX_POOL_AUTH_TOKEN: "secret-machine-token",
++    });
++    expect(launch.args).toContain("features.apps=false");
++    expect(launch.args).toContain("features.hooks=false");
++    expect(launch.args).toContain('model_provider="bb-account-pool"');
++  });
++});
+diff --git a/plugins/provider-codex/src/bridge/bridge.ts b/plugins/provider-codex/src/bridge/bridge.ts
+index 438e6190e57795f49a9c7333cdd03a91f4d11c7b..70a9361d6ea7ed8779b2fa2ab380c2ec81700e6f 100644
+--- a/plugins/provider-codex/src/bridge/bridge.ts
++++ b/plugins/provider-codex/src/bridge/bridge.ts
+@@ -314,6 +314,21 @@ const CODEX_APP_SERVER_COMMAND_ENV = "BB_CODEX_BRIDGE_APP_SERVER_COMMAND";
+ const CODEX_APP_SERVER_ARGS_ENV = "BB_CODEX_BRIDGE_APP_SERVER_ARGS";
+ const CODEX_POOL_BASE_URL_ENV = "CODEX_OPENAI_BASE_URL";
+ const CODEX_POOL_AUTH_TOKEN_ENV = "CODEX_POOL_AUTH_TOKEN";
++const CODEX_MINIMAL_RUNTIME_ENV = "BB_CODEX_MINIMAL_RUNTIME";
++const CODEX_MINIMAL_RUNTIME_ARGS = [
++  "-c",
++  "features.apps=false",
++  "-c",
++  "features.plugins=false",
++  "-c",
++  "features.remote_plugin=false",
++  "-c",
++  "features.hooks=false",
++  "-c",
++  "features.skill_search=false",
++  "-c",
++  "analytics.enabled=false",
++] as const;
+ 
+ const CODEX_INITIALIZE_PARAMS = {
+   clientInfo: { name: "bb", version: "1.0.0", title: null },
+@@ -384,11 +399,16 @@ export function resolveAppServerLaunch(env: NodeJS.ProcessEnv): {
+ } {
+   const command = env[CODEX_APP_SERVER_COMMAND_ENV];
+   const rawArgs = env[CODEX_APP_SERVER_ARGS_ENV];
+-  const args = command
++  const baseArgs = command
+     ? rawArgs
+       ? z.array(z.string()).parse(JSON.parse(rawArgs))
+       : []
+     : ["app-server"];
++  const minimalArgs =
++    env[CODEX_MINIMAL_RUNTIME_ENV] === "1"
++      ? [...CODEX_MINIMAL_RUNTIME_ARGS]
++      : [];
++  const args = [...baseArgs, ...minimalArgs];
+   const poolBaseUrl = env[CODEX_POOL_BASE_URL_ENV];
+   const poolToken = env[CODEX_POOL_AUTH_TOKEN_ENV];
+   if (!poolBaseUrl || !poolToken) return { command: command ?? "codex", args };
+diff --git a/plugins/provider-pi/src/bridge/bb-pi-extension.ts b/plugins/provider-pi/src/bridge/bb-pi-extension.ts
+index a16e8071a1645d427cd2896086eddbc88871b6d7..8061d96c63a00730c08758ee8e2171199e79f17a 100644
+--- a/plugins/provider-pi/src/bridge/bb-pi-extension.ts
++++ b/plugins/provider-pi/src/bridge/bb-pi-extension.ts
+@@ -1,6 +1,7 @@
+ export const BB_PI_EXTENSION_SOURCE = String.raw`
+ import { readFileSync, renameSync } from "node:fs";
+ import { connect } from "node:net";
++import { isAbsolute, relative, resolve } from "node:path";
+ import { StringDecoder } from "node:string_decoder";
+ import * as PiRuntime from "@earendil-works/pi-coding-agent";
+ const { SessionManager } = PiRuntime;
+@@ -189,12 +190,29 @@ export default async function bbExtension(pi) {
+   };
+   const toolsFile = process.env.PI_BB_TOOLS_FILE;
+   const tools = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : [];
++  const injectedToolNames = new Set(tools.map((tool) => tool.name));
++  const permissionMode = process.env.PI_BB_PERMISSION_MODE === "accept-edits" ? "accept-edits" : "full";
++  const workspaceCwd = process.env.PI_BB_WORKSPACE_CWD || process.cwd();
++  const READ_ONLY_PI_TOOLS = new Set(["read", "grep", "find", "ls"]);
+   const pendingToolCalls = new Map();
++  const pendingToolApprovals = new Map();
+   let nextId = 0;
+   let sessionContext = null;
+   let runId = 0;
+   let lastSettlement = null;
+ 
++  function isInsideWorkspace(targetPath) {
++    if (typeof targetPath !== "string" || targetPath.trim().length === 0) {
++      return false;
++    }
++    const resolvedRoot = resolve(workspaceCwd);
++    const resolvedTarget = isAbsolute(targetPath)
++      ? resolve(targetPath)
++      : resolve(resolvedRoot, targetPath);
++    const rel = relative(resolvedRoot, resolvedTarget);
++    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
++  }
++
+   const onBridgeLine = (line) => {
+     const trimmed = line.trim();
+     if (!trimmed) return;
+@@ -215,6 +233,16 @@ export default async function bbExtension(pi) {
+       }
+       return;
+     }
++    if (message.kind === "tool-approval-result") {
++      const pending = pendingToolApprovals.get(message.id);
++      if (!pending) return;
++      pendingToolApprovals.delete(message.id);
++      pending.resolve({
++        allow: message.allow === true,
++        reason: typeof message.reason === "string" ? message.reason : undefined,
++      });
++      return;
++    }
+     if (message.kind === "request") {
+       void handleBridgeRequest(message);
+     }
+@@ -332,6 +360,41 @@ export default async function bbExtension(pi) {
+     });
+   }
+ 
++  pi.on("tool_call", async (event) => {
++    if (permissionMode === "full") {
++      return undefined;
++    }
++    const toolName = typeof event?.toolName === "string" ? event.toolName : "";
++    if (READ_ONLY_PI_TOOLS.has(toolName) || injectedToolNames.has(toolName)) {
++      return undefined;
++    }
++    if (
++      (toolName === "write" || toolName === "edit") &&
++      isInsideWorkspace(event?.input?.path)
++    ) {
++      return undefined;
++    }
++    nextId += 1;
++    const id = "ta-" + String(nextId);
++    const decision = await new Promise((resolveApproval) => {
++      pendingToolApprovals.set(id, { resolve: resolveApproval });
++      writeLine({
++        kind: "tool-approval",
++        id,
++        toolCallId: typeof event?.toolCallId === "string" ? event.toolCallId : id,
++        toolName,
++        input: event?.input && typeof event.input === "object" ? event.input : {},
++      });
++    });
++    if (decision.allow) {
++      return undefined;
++    }
++    return {
++      block: true,
++      reason: decision.reason || "Denied by BB permission policy",
++    };
++  });
++
+   pi.on("session_start", async (_event, ctx) => {
+     sessionContext = ctx;
+     writeLine({
+diff --git a/plugins/provider-pi/src/bridge/bridge.ts b/plugins/provider-pi/src/bridge/bridge.ts
+index 0833d49a7a07fe416c6a10566da6717d1fa7b35a..384eeb22da22a3bc9a51021aab10b99d0bf1f01e 100644
+--- a/plugins/provider-pi/src/bridge/bridge.ts
++++ b/plugins/provider-pi/src/bridge/bridge.ts
+@@ -7,6 +7,7 @@ import { join } from "node:path";
+ import { isDeepStrictEqual } from "node:util";
+ import { z } from "zod";
+ import {
++  BRIDGE_INBOUND_REQUEST_METHODS,
+   BRIDGE_JSON_RPC_ERRORS,
+   BRIDGE_NOTIFICATION_METHODS,
+   PROVIDER_BRIDGE_PROTOCOL_VERSION,
+@@ -21,6 +22,7 @@ import {
+   decodeBridgeJsonRpcResponse,
+   experimental_defineProviderBridge,
+   initializeParamsSchema,
++  pendingInteractionResolutionSchema,
+   providerInstallationRunParamsSchema,
+   providerInstallationStatusParamsSchema,
+   providerMaintenanceParamsSchema,
+@@ -35,6 +37,7 @@ import {
+   threadStopParamsSchema,
+   turnStartParamsSchema,
+   turnSteerParamsSchema,
++  type ApprovalPendingInteractionPayload,
+   type BridgeToolCallRequest,
+   type InitializeResult,
+   type ThreadDelta,
+@@ -206,12 +209,183 @@ interface ThreadSession {
+ let sessionSerialCounter = 0;
+ const THREAD_STOP_CLOSE_TIMEOUT_MS = 8_000;
+ 
++interface ToolApprovalInteractionRequest {
++  jsonrpc: "2.0";
++  id: string;
++  method: typeof BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest;
++  params: {
++    providerThreadId: string;
++    threadId: string;
++    turnId: null;
++    payload: ApprovalPendingInteractionPayload;
++  };
++}
++
++interface PendingToolApprovalWaiter {
++  sessionSerial: number;
++  resolve: (decision: { allow: boolean; reason?: string }) => void;
++}
++
+ const { send, sendResult, sendError } = createBridgeIo<
+-  BridgeEventNotification | BridgeToolCallRequest | InteractionUiRequest
++  | BridgeEventNotification
++  | BridgeToolCallRequest
++  | InteractionUiRequest
++  | ToolApprovalInteractionRequest
+ >();
+ 
+ const sessions = new Map<string, ThreadSession>();
+ const closingSessions = new Map<string, Promise<string | undefined>>();
++const pendingToolApprovals = new Map<string, PendingToolApprovalWaiter>();
++let toolApprovalRequestCounter = 0;
++
++function cancelPendingToolApprovalsForSession(
++  sessionSerial: number,
++  reason: string,
++): void {
++  for (const [id, waiter] of pendingToolApprovals) {
++    if (waiter.sessionSerial !== sessionSerial) continue;
++    pendingToolApprovals.delete(id);
++    waiter.resolve({ allow: false, reason });
++  }
++}
++
++function handleToolApprovalResponse(
++  response: NonNullable<ReturnType<typeof decodeBridgeJsonRpcResponse>>,
++): boolean {
++  const id = String(response.id);
++  const waiter = pendingToolApprovals.get(id);
++  if (!waiter) {
++    return false;
++  }
++  pendingToolApprovals.delete(id);
++  if ("error" in response) {
++    waiter.resolve({
++      allow: false,
++      reason: response.error.message ?? "Approval request failed",
++    });
++    return true;
++  }
++  const parsed = pendingInteractionResolutionSchema.safeParse(response.result);
++  if (!parsed.success || !("decision" in parsed.data)) {
++    waiter.resolve({ allow: false, reason: "Invalid approval response" });
++    return true;
++  }
++  const decision = parsed.data.decision;
++  const denyReason =
++    decision === "deny"
++      ? (parsed.data.reason ?? "Denied by BB permission policy")
++      : undefined;
++  waiter.resolve({
++    allow: decision === "allow_once" || decision === "allow_for_session",
++    ...(denyReason !== undefined ? { reason: denyReason } : {}),
++  });
++  return true;
++}
++
++function buildPiToolApprovalPayload(args: {
++  toolCallId: string;
++  toolName: string;
++  input: Record<string, unknown>;
++  cwd: string;
++}): ApprovalPendingInteractionPayload {
++  if (args.toolName === "bash" || args.toolName === "powershell") {
++    const command =
++      typeof args.input.command === "string" && args.input.command.trim().length > 0
++        ? args.input.command
++        : JSON.stringify(args.input);
++    return {
++      kind: "approval",
++      subject: {
++        kind: "command",
++        itemId: args.toolCallId,
++        command,
++        cwd: args.cwd,
++        actions: [],
++        sessionGrant: null,
++      },
++      reason: null,
++      availableDecisions: ["allow_once", "allow_for_session", "deny"],
++    };
++  }
++  if (args.toolName === "write" || args.toolName === "edit") {
++    const targetPath =
++      typeof args.input.path === "string" && args.input.path.trim().length > 0
++        ? args.input.path
++        : null;
++    return {
++      kind: "approval",
++      subject: {
++        kind: "file_change",
++        itemId: args.toolCallId,
++        writeScope: targetPath,
++        sessionGrant: null,
++      },
++      reason: null,
++      availableDecisions: ["allow_once", "allow_for_session", "deny"],
++    };
++  }
++  return {
++    kind: "approval",
++    subject: {
++      kind: "tool_use",
++      itemId: args.toolCallId,
++      tool: args.toolName || "unknown",
++      presentation: {
++        icon: { glyph: "wrench" },
++        label: {
++          pending: `Running ${args.toolName || "tool"}`,
++          completed: `Ran ${args.toolName || "tool"}`,
++        },
++        title: args.toolName || "Tool call",
++        detail: JSON.stringify(args.input, null, 2).slice(0, 4000),
++      },
++    },
++    reason: null,
++    availableDecisions: ["allow_once", "allow_for_session", "deny"],
++  };
++}
++
++function createOnToolApprovalRequest(args: {
++  sessionSerial: number;
++  threadId: string;
++  providerThreadId: string;
++  cwd: string;
++}): NonNullable<PiRpcSessionOptions["onToolApprovalRequest"]> {
++  return (request) => {
++    const active = sessions.get(args.threadId);
++    if (!active || active.sessionSerial !== args.sessionSerial || active.closing) {
++      return Promise.resolve({
++        allow: false,
++        reason: "Pi session is closing",
++      });
++    }
++    toolApprovalRequestCounter += 1;
++    const requestId = `pi-approval-${toolApprovalRequestCounter}`;
++    const payload = buildPiToolApprovalPayload({
++      toolCallId: request.toolCallId,
++      toolName: request.toolName,
++      input: request.input,
++      cwd: args.cwd,
++    });
++    return new Promise<{ allow: boolean; reason?: string }>((resolve) => {
++      pendingToolApprovals.set(requestId, {
++        sessionSerial: args.sessionSerial,
++        resolve,
++      });
++      send({
++        jsonrpc: "2.0",
++        id: requestId,
++        method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
++        params: {
++          providerThreadId: args.providerThreadId,
++          threadId: args.threadId,
++          turnId: null,
++          payload,
++        },
++      });
++    });
++  };
++}
+ const { forwardToolCall, handleToolCallResponse, resolvePendingToolCalls } =
+   createPendingToolCallTracker({ sendToolCall: send });
+ 
+@@ -294,6 +468,10 @@ async function closeThreadSession(args: {
+   threadSession.closing = true;
+   resolvePendingToolCalls(threadSession, args.message);
+   extensionUi.cancelPendingForScope(threadSession);
++  cancelPendingToolApprovalsForSession(
++    threadSession.sessionSerial,
++    args.message,
++  );
+   const closePromise = Promise.resolve()
+     .then(() =>
+       threadSession.session.closeGracefully(THREAD_STOP_CLOSE_TIMEOUT_MS),
+@@ -735,6 +913,7 @@ function buildSessionOptions(args: {
+     ...(args.params.dynamicTools && args.params.dynamicTools.length > 0
+       ? { dynamicTools: args.params.dynamicTools }
+       : {}),
++    permissionMode: args.params.permissionMode,
+     scratchDir: requireScratchDir(),
+     extensionPath: requireExtensionPath(),
+     recordThreadId: args.threadId,
+@@ -742,6 +921,12 @@ function buildSessionOptions(args: {
+       sessionSerial: args.sessionSerial,
+       threadId: args.threadId,
+     }),
++    onToolApprovalRequest: createOnToolApprovalRequest({
++      sessionSerial: args.sessionSerial,
++      threadId: args.threadId,
++      providerThreadId: args.providerThreadId,
++      cwd: args.params.cwd,
++    }),
+   };
+ }
+ 
+@@ -807,6 +992,10 @@ function retireReplacedPiChild(replaced: ThreadSession): void {
+     "Pi thread session replaced while tool call was pending",
+   );
+   extensionUi.cancelPendingForScope(replaced);
++  cancelPendingToolApprovalsForSession(
++    replaced.sessionSerial,
++    "Pi thread session replaced while approval was pending",
++  );
+   void replaced.session
+     .closeGracefully(THREAD_STOP_CLOSE_TIMEOUT_MS)
+     .catch(() => undefined);
+@@ -1018,11 +1207,14 @@ async function reconcileTurnOptions(
+     turnOptions.thinkingLevel !== undefined &&
+     turnOptions.thinkingLevel !== construction.thinkingLevel;
+   const piExited = threadSession.session.hasExited();
++  const permissionModeChanged =
++    turnOptions.permissionMode !== construction.permissionMode;
+   if (
+     !piExited &&
+     !environmentChanged &&
+     changedModelRequest === undefined &&
+-    !thinkingLevelChanged
++    !thinkingLevelChanged &&
++    !permissionModeChanged
+   ) {
+     return threadSession;
+   }
+@@ -1039,12 +1231,14 @@ async function reconcileTurnOptions(
+     !piExited &&
+     !environmentChanged &&
+     !modelChanged &&
+-    !thinkingLevelChanged
++    !thinkingLevelChanged &&
++    !permissionModeChanged
+   ) {
+     return threadSession;
+   }
+   const rebuildParams: PiSessionParams = {
+     ...construction,
++    permissionMode: turnOptions.permissionMode,
+     ...(shellEnvOverrides === undefined ? {} : { shellEnvOverrides }),
+     ...(turnOptions.model === undefined ? {} : { model: turnOptions.model }),
+     ...(turnOptions.thinkingLevel === undefined
+@@ -1232,6 +1426,9 @@ async function handleThreadDiscard(
+ function handleParsedMessage(parsed: unknown): void {
+   const response = decodeBridgeJsonRpcResponse(parsed);
+   if (response) {
++    if (handleToolApprovalResponse(response)) {
++      return;
++    }
+     if (extensionUi.handleRuntimeResponse(response)) {
+       return;
+     }
+diff --git a/plugins/provider-pi/src/bridge/rpc-session.ts b/plugins/provider-pi/src/bridge/rpc-session.ts
+index 40f410b8c240a29d0d5501868ea49e6783c2c66f..42395c8450e543ccac26f4e5925e0537b85783bd 100644
+--- a/plugins/provider-pi/src/bridge/rpc-session.ts
++++ b/plugins/provider-pi/src/bridge/rpc-session.ts
+@@ -22,6 +22,7 @@ export interface PiRpcSessionOptions {
+   additionalSkillPaths?: readonly string[];
+   shellEnvOverrides?: Record<string, string>;
+   dynamicTools?: readonly DynamicToolDefinition[];
++  permissionMode?: "accept-edits" | "full";
+   sessionFilePath: string;
+   sessionDir: string;
+   systemPrompt?: string;
+@@ -31,6 +32,11 @@ export interface PiRpcSessionOptions {
+   recordThreadId: string;
+   noSession?: boolean;
+   onExtensionUiRequest?: (request: Record<string, unknown>) => void;
++  onToolApprovalRequest?: (request: {
++    toolCallId: string;
++    toolName: string;
++    input: Record<string, unknown>;
++  }) => Promise<{ allow: boolean; reason?: string }>;
+ }
+ 
+ export interface DynamicToolDefinition {
+@@ -346,6 +352,8 @@ export class PiRpcSession {
+       env: buildProviderCliEnv({
+         ...(this.options.shellEnvOverrides ?? {}),
+         PI_BB_TOOLS_FILE: toolsFilePath,
++        PI_BB_PERMISSION_MODE: this.options.permissionMode ?? "full",
++        PI_BB_WORKSPACE_CWD: this.options.cwd,
+       }),
+       args,
+       onEvent: (event) => {
+@@ -1134,6 +1142,46 @@ export class PiRpcSession {
+       );
+       return;
+     }
++    if (message.kind === "tool-approval" && child) {
++      const id = String(message.id);
++      const toolCallId =
++        typeof message.toolCallId === "string" && message.toolCallId.length > 0
++          ? message.toolCallId
++          : id;
++      const toolName = String(message.toolName ?? "");
++      const input =
++        typeof message.input === "object" && message.input !== null
++          ? (message.input as Record<string, unknown>)
++          : {};
++      const handler = this.options.onToolApprovalRequest;
++      if (!handler) {
++        child.sendChannel({
++          kind: "tool-approval-result",
++          id,
++          allow: true,
++        });
++        return;
++      }
++      void handler({ toolCallId, toolName, input }).then(
++        (decision) => {
++          child.sendChannel({
++            kind: "tool-approval-result",
++            id,
++            allow: decision.allow,
++            ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
++          });
++        },
++        (error: unknown) => {
++          child.sendChannel({
++            kind: "tool-approval-result",
++            id,
++            allow: false,
++            reason: error instanceof Error ? error.message : String(error),
++          });
++        },
++      );
++      return;
++    }
+     if (message.kind === "reply") {
+       const reply = this.channelReplies.get(String(message.id));
+       if (!reply) {
+diff --git a/plugins/provider-pi/src/declaration.ts b/plugins/provider-pi/src/declaration.ts
+index 9d942ad6fa5df95af18476ed9eb57baa3a84dbd1..308d0ac27752f5e935f40332d13279567ab06402 100644
+--- a/plugins/provider-pi/src/declaration.ts
++++ b/plugins/provider-pi/src/declaration.ts
+@@ -21,7 +21,7 @@ export function piProviderDeclaration(): PluginProviderDeclaration {
+       supportsManualCompaction: true,
+       supportsThreadArchive: false,
+       supportsThreadRename: false,
+-      permissionModes: ["full"],
++      permissionModes: ["accept-edits", "auto", "full"],
+       reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+     },
+     reasoningLevels: [
+diff --git a/plugins/provider-pi/src/session-params.test.ts b/plugins/provider-pi/src/session-params.test.ts
+index 830ee110774696314215b44e2b8f9a477f17da3d..0407c1a4b3d201b3c1ed150de73d90ec1efcc38b 100644
+--- a/plugins/provider-pi/src/session-params.test.ts
++++ b/plugins/provider-pi/src/session-params.test.ts
+@@ -70,4 +70,18 @@ describe("buildPiSessionParams", () => {
+     });
+     expect(withMode("replace")).not.toHaveProperty("appendSystemPrompt");
+   });
++
++  it("maps accept-edits and auto to accept-edits runtime mode while preserving full", () => {
++    const withPermission = (permissionMode: "accept-edits" | "auto" | "full") =>
++      buildPiSessionParams({
++        threadId: "bb-thread-1",
++        cwd: "/tmp/worktree",
++        instructionMode: "append",
++        options: { permissionMode },
++      }).permissionMode;
++
++    expect(withPermission("accept-edits")).toBe("accept-edits");
++    expect(withPermission("auto")).toBe("accept-edits");
++    expect(withPermission("full")).toBe("full");
++  });
+ });
+diff --git a/plugins/provider-pi/src/session-params.ts b/plugins/provider-pi/src/session-params.ts
+index badc3563153060a797ab8f8ba93691a70cccc07f..160776d28d5450d959ae073ae6a965ec230e5f6e 100644
+--- a/plugins/provider-pi/src/session-params.ts
++++ b/plugins/provider-pi/src/session-params.ts
+@@ -2,9 +2,20 @@ import {
+   buildShellEnvOverrides,
+   type DynamicTool,
+   type InstructionMode,
++  type PermissionMode,
+   type ReasoningLevel,
+ } from "@get-bb/plugin-sdk/provider-bridge";
+ 
++export type PiRuntimePermissionMode = "accept-edits" | "full";
++
++function toPiRuntimePermissionMode(
++  permissionMode: PermissionMode | undefined,
++): PiRuntimePermissionMode {
++  return permissionMode === "full" || permissionMode === undefined
++    ? "full"
++    : "accept-edits";
++}
++
+ type PiReasoningLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
+ 
+ function toPiThinkingLevel(
+@@ -29,6 +40,7 @@ interface PiSessionOptions {
+   reasoningLevel?: ReasoningLevel | undefined;
+   instructions?: string | undefined;
+   envVars?: Record<string, string> | undefined;
++  permissionMode?: PermissionMode | undefined;
+ }
+ 
+ interface BuildPiSessionParamsArgs {
+@@ -47,18 +59,21 @@ export interface PiSessionParams {
+   cwd: string;
+   dynamicTools?: readonly DynamicTool[];
+   model?: string;
++  permissionMode: PiRuntimePermissionMode;
+   shellEnvOverrides: Record<string, string>;
+   thinkingLevel?: PiReasoningLevel;
+ }
+ 
+ export interface PiTurnOptions {
+   model: string | undefined;
++  permissionMode: PiRuntimePermissionMode;
+   thinkingLevel: PiReasoningLevel | undefined;
+ }
+ 
+ export function buildPiTurnOptions(options: PiSessionOptions): PiTurnOptions {
+   return {
+     model: options.model ? options.model : undefined,
++    permissionMode: toPiRuntimePermissionMode(options.permissionMode),
+     thinkingLevel: toPiThinkingLevel(options.reasoningLevel),
+   };
+ }
+@@ -70,6 +85,7 @@ export function buildPiSessionParams(
+   const thinkingLevel = toPiThinkingLevel(args.options.reasoningLevel);
+   return {
+     cwd: args.cwd,
++    permissionMode: toPiRuntimePermissionMode(args.options.permissionMode),
+     shellEnvOverrides: {
+       BB_THREAD_ID: args.threadId,
+       ...buildShellEnvOverrides(args.options.envVars),

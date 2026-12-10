@@ -1,0 +1,34 @@
+{
+  "id": "visible-question-answers",
+  "patchFile": "0005-visible-question-answers.patch",
+  "patchSha256": "5a1946e613b3680202c580495378373707fdd62fdee747dc9e70e55c48717b1f",
+  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "ownedPaths": [
+    "apps/app/src/components/thread/timeline/QuestionAnswerCard.test.tsx",
+    "apps/app/src/components/thread/timeline/QuestionAnswerCard.tsx",
+    "apps/app/src/components/thread/timeline/QuestionWorkRowBody.tsx",
+    "apps/app/src/components/thread/timeline/ThreadTimelineRows.dim.test.ts",
+    "apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx",
+    "apps/app/src/components/thread/timeline/TimelineRowDetails.tsx",
+    "apps/app/src/test/fixtures/thread-timeline-rows.ts",
+    "packages/client-core/src/timeline/timeline-auto-expand.ts",
+    "packages/client-core/test/timeline-auto-expand.test.ts",
+    "packages/thread-view/src/completed-turn-grouping.ts",
+    "packages/thread-view/src/index.ts",
+    "packages/thread-view/src/timeline-message-helpers.ts",
+    "packages/thread-view/src/timeline-view.ts",
+    "packages/thread-view/test/completed-turn-grouping.test.ts",
+    "packages/thread-view/test/timeline-view.test.ts"
+  ],
+  "buildTargets": [
+    "@bb/thread-view",
+    "@bb/client-core",
+    "@bb/app",
+    "@bb/server"
+  ],
+  "testCommands": [
+    "pnpm --filter @bb/thread-view exec vitest run test/completed-turn-grouping.test.ts test/timeline-view.test.ts",
+    "pnpm --filter @bb/client-core exec vitest run test/timeline-auto-expand.test.ts",
+    "pnpm --filter @bb/app exec vitest run src/components/thread/timeline/QuestionAnswerCard.test.tsx src/components/thread/timeline/ThreadTimelineRows.dim.test.ts"
+  ]
+}

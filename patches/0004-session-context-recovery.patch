@@ -1,0 +1,1835 @@
+diff --git a/apps/host-daemon/src/app.ts b/apps/host-daemon/src/app.ts
+index a0e10205276d8f55636edfdf94f093e0c3ed8226..909ab1f932d5324f00f097cfa7c1929af00259ab 100644
+--- a/apps/host-daemon/src/app.ts
++++ b/apps/host-daemon/src/app.ts
+@@ -901,6 +901,11 @@ export async function createHostDaemonApp(
+         source: "fetchProjectAttachment",
+         request: () => serverClient.fetchProjectAttachment(args),
+       }),
++    fetchThreadRecoveryContext: (args) =>
++      runSessionRequest({
++        source: "fetchThreadRecoveryContext",
++        request: () => serverClient.fetchThreadRecoveryContext(args),
++      }),
+     skillTreeTransport,
+     fetchPluginHostArtifact: (args) =>
+       runSessionRequest({
+diff --git a/apps/host-daemon/src/command-dispatch-support.ts b/apps/host-daemon/src/command-dispatch-support.ts
+index 731a779af7ca7dcb57e4e884c9aef1d8e8d5aa52..2b41b2f88853140efdb497de4fc685563832fe8b 100644
+--- a/apps/host-daemon/src/command-dispatch-support.ts
++++ b/apps/host-daemon/src/command-dispatch-support.ts
+@@ -16,6 +16,7 @@ import {
+   type HostDaemonInjectedSkillSource,
+   type HostDaemonOnlineRpcCommand,
+   type HostDaemonConnectTunnelIdentity,
++  type HostDaemonThreadRecoveryContextResponse,
+   type WorkspaceContext,
+ } from "@bb/host-daemon-contract";
+ import { BRIDGE_JSON_RPC_ERRORS } from "@bb/provider-bridge-protocol";
+@@ -29,6 +30,7 @@ import { ensurePluginProcessDataDir } from "@bb/process-utils";
+ import type { InteractiveResolveCommandInput } from "./interactive-request-registry.js";
+ import { RuntimeManager, type RuntimeEntry } from "./runtime-manager.js";
+ import type { FetchProjectAttachment } from "./project-attachments.js";
++import type { FetchThreadRecoveryContextArgs } from "./server-client.js";
+ import type { SkillTreeTransport } from "./skill-trees.js";
+ import type { HostDaemonLogger } from "./logger.js";
+ import type { PluginHostManager } from "./plugin-host-manager.js";
+@@ -53,6 +55,9 @@ export interface CommandDispatchOptions {
+   dataDir: string;
+   logger: Pick<HostDaemonLogger, "debug" | "warn">;
+   fetchProjectAttachment: FetchProjectAttachment;
++  fetchThreadRecoveryContext?: (
++    args: FetchThreadRecoveryContextArgs,
++  ) => Promise<HostDaemonThreadRecoveryContextResponse>;
+   skillTreeTransport?: SkillTreeTransport;
+   fetchPluginHostArtifact?: FetchPluginHostArtifact;
+   pluginHost?: Pick<PluginHostManager, "call" | "cancel">;
+diff --git a/apps/host-daemon/src/command-handlers/thread-recovery.test.ts b/apps/host-daemon/src/command-handlers/thread-recovery.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e73651d56ef16607d7b1ad0e9ca928431bf61e7c
+--- /dev/null
++++ b/apps/host-daemon/src/command-handlers/thread-recovery.test.ts
+@@ -0,0 +1,210 @@
++import { makeTempDir } from "@bb/test-helpers";
++import { describe, expect, it, vi } from "vitest";
++import { dispatchCommand } from "../command-dispatch.js";
++import type { CommandOf } from "../command-dispatch-support.js";
++import {
++  createHarness,
++  DISPATCH_TEST_BRIDGE_LAUNCH,
++  fetchDispatchTestArtifact,
++  makeDispatchOptions,
++} from "../../test/command/dispatch-helpers.js";
++
++function makeTurnSubmitCommand(args: {
++  requestId: string;
++  text: string;
++}): CommandOf<"turn.submit"> {
++  return {
++    type: "turn.submit",
++    environmentId: "env-recovery",
++    threadId: "thr-recovery",
++    requestId: args.requestId,
++    bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
++    input: [{ type: "text", text: args.text, mentions: [] }],
++    options: {
++      model: "gemini-4",
++      serviceTier: "default",
++      providerOptions: {},
++      permissionMode: "accept-edits",
++      permissionScope: "workspace",
++      approvalReviewer: "user",
++      permissionEscalation: "ask",
++    },
++    target: {
++      mode: "start",
++    },
++    resumeContext: {
++      additionalWorkspaceFolders: [],
++      workspaceContext: {
++        workspacePath: "/tmp/env-recovery",
++      },
++      projectId: "proj-1",
++      providerId: "acp-antigravity-acp",
++      bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
++      providerThreadId: "old-session-id",
++      providerThreadPrompted: true,
++      instructions: "system instructions",
++      dynamicTools: [],
++      mcpServers: [],
++      contributedEnv: [],
++      injectedSkillSources: [],
++      instructionMode: "append",
++    },
++  };
++}
++
++describe("host-daemon turn.submit context recovery", () => {
++  it("fetches and injects recovery context once when resumeThread reports contextLost", async () => {
++    const dataDir = await makeTempDir("bb-host-recovery-test-");
++    const { manager, runtime, threadControls } = createHarness({
++      workspacePath: "/tmp/env-recovery",
++    });
++
++    const receivedRecoveryContexts: Array<string | undefined> = [];
++    runtime.resumeThread = async (args) => {
++      threadControls.setProviderSession(args.threadId, {
++        providerId: args.providerId,
++        providerThreadId: "fresh-session-id",
++      });
++      return {
++        providerThreadId: "fresh-session-id",
++        contextLost: true,
++      };
++    };
++    runtime.runTurn = async (args) => {
++      receivedRecoveryContexts.push(args.recoveryContext);
++      return { status: "started" };
++    };
++
++    const fetchThreadRecoveryContext = vi.fn(async () => ({
++      recoveryContext:
++        "<recovered_thread_history>\nPrior context\n</recovered_thread_history>",
++      includedTurns: 2,
++      omittedTurns: 0,
++      totalTurns: 2,
++    }));
++
++    const options = makeDispatchOptions({
++      runtimeManager: manager,
++      dataDir,
++      fetchPluginHostArtifact: fetchDispatchTestArtifact,
++      fetchThreadRecoveryContext,
++    });
++
++    await dispatchCommand(
++      makeTurnSubmitCommand({ requestId: "req-1", text: "Continue task" }),
++      options,
++    );
++
++    expect(fetchThreadRecoveryContext).toHaveBeenCalledTimes(1);
++    expect(fetchThreadRecoveryContext).toHaveBeenCalledWith({
++      threadId: "thr-recovery",
++      excludeRequestId: "req-1",
++      previousProviderThreadId: "old-session-id",
++      newProviderThreadId: "fresh-session-id",
++    });
++    expect(receivedRecoveryContexts).toEqual([
++      "<recovered_thread_history>\nPrior context\n</recovered_thread_history>",
++    ]);
++
++    await dispatchCommand(
++      makeTurnSubmitCommand({ requestId: "req-2", text: "Follow up" }),
++      options,
++    );
++
++    expect(fetchThreadRecoveryContext).toHaveBeenCalledTimes(1);
++    expect(receivedRecoveryContexts).toEqual([
++      "<recovered_thread_history>\nPrior context\n</recovered_thread_history>",
++      undefined,
++    ]);
++  });
++
++  it("skips fetching recovery context when resumeThread restores the session", async () => {
++    const dataDir = await makeTempDir("bb-host-recovery-ok-");
++    const { manager, runtime, threadControls } = createHarness({
++      workspacePath: "/tmp/env-recovery",
++    });
++
++    const receivedRecoveryContexts: Array<string | undefined> = [];
++    runtime.resumeThread = async (args) => {
++      threadControls.setProviderSession(args.threadId, {
++        providerId: args.providerId,
++        providerThreadId: args.providerThreadId,
++      });
++      return {
++        providerThreadId: args.providerThreadId,
++        contextLost: false,
++      };
++    };
++    runtime.runTurn = async (args) => {
++      receivedRecoveryContexts.push(args.recoveryContext);
++      return { status: "started" };
++    };
++
++    const fetchThreadRecoveryContext = vi.fn(async () => ({
++      recoveryContext: "should not be fetched",
++      includedTurns: 1,
++      omittedTurns: 0,
++      totalTurns: 1,
++    }));
++
++    const options = makeDispatchOptions({
++      runtimeManager: manager,
++      dataDir,
++      fetchPluginHostArtifact: fetchDispatchTestArtifact,
++      fetchThreadRecoveryContext,
++    });
++
++    await dispatchCommand(
++      makeTurnSubmitCommand({ requestId: "req-ok", text: "Normal turn" }),
++      options,
++    );
++
++    expect(fetchThreadRecoveryContext).not.toHaveBeenCalled();
++    expect(receivedRecoveryContexts).toEqual([undefined]);
++  });
++
++  it("degrades gracefully when fetching recovery context fails", async () => {
++    const dataDir = await makeTempDir("bb-host-recovery-fail-");
++    const { manager, runtime, threadControls } = createHarness({
++      workspacePath: "/tmp/env-recovery",
++    });
++
++    const receivedRecoveryContexts: Array<string | undefined> = [];
++    runtime.resumeThread = async (args) => {
++      threadControls.setProviderSession(args.threadId, {
++        providerId: args.providerId,
++        providerThreadId: "fresh-session-id",
++      });
++      return {
++        providerThreadId: "fresh-session-id",
++        contextLost: true,
++      };
++    };
++    runtime.runTurn = async (args) => {
++      receivedRecoveryContexts.push(args.recoveryContext);
++      return { status: "started" };
++    };
++
++    const warn = vi.fn();
++    const fetchThreadRecoveryContext = vi.fn(async () => {
++      throw new Error("server unavailable");
++    });
++
++    const options = makeDispatchOptions({
++      runtimeManager: manager,
++      dataDir,
++      logger: { debug: () => undefined, warn },
++      fetchPluginHostArtifact: fetchDispatchTestArtifact,
++      fetchThreadRecoveryContext,
++    });
++
++    await dispatchCommand(
++      makeTurnSubmitCommand({ requestId: "req-fail", text: "Still send" }),
++      options,
++    );
++
++    expect(fetchThreadRecoveryContext).toHaveBeenCalledTimes(1);
++    expect(warn).toHaveBeenCalledTimes(1);
++    expect(receivedRecoveryContexts).toEqual([undefined]);
++  });
++});
+diff --git a/apps/host-daemon/src/command-handlers/thread.ts b/apps/host-daemon/src/command-handlers/thread.ts
+index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64a299757d 100644
+--- a/apps/host-daemon/src/command-handlers/thread.ts
++++ b/apps/host-daemon/src/command-handlers/thread.ts
+@@ -196,6 +196,40 @@ async function resolveThreadStartRuntime(
+   return { bridgeLaunch, entry };
+ }
+ 
++interface PendingContextRecovery {
++  previousProviderThreadId: string;
++  newProviderThreadId: string;
++}
++
++const pendingContextRecoveryByEntry = new WeakMap<
++  RuntimeEntry,
++  Map<string, PendingContextRecovery>
++>();
++
++function recordPendingContextRecovery(
++  entry: RuntimeEntry,
++  threadId: string,
++  recovery: PendingContextRecovery | null,
++): void {
++  let byThread = pendingContextRecoveryByEntry.get(entry);
++  if (recovery === null) {
++    byThread?.delete(threadId);
++    return;
++  }
++  if (!byThread) {
++    byThread = new Map();
++    pendingContextRecoveryByEntry.set(entry, byThread);
++  }
++  byThread.set(threadId, recovery);
++}
++
++function getPendingContextRecovery(
++  entry: RuntimeEntry,
++  threadId: string,
++): PendingContextRecovery | undefined {
++  return pendingContextRecoveryByEntry.get(entry)?.get(threadId);
++}
++
+ async function resumeThreadRuntimeIfMissing(
+   args: ResumeThreadRuntimeIfMissingArgs,
+ ): Promise<void> {
+@@ -220,7 +254,7 @@ async function resumeThreadRuntimeIfMissing(
+       entry,
+       threadId: command.threadId,
+     });
+-  await entry.runtime.resumeThread({
++  const resumed = await entry.runtime.resumeThread({
+     ...workspaceRoots,
+     bridgeLaunch,
+     skillRoots: entry.skillRoots,
+@@ -237,6 +271,16 @@ async function resumeThreadRuntimeIfMissing(
+     mcpServers: resumeContext.mcpServers,
+     instructionMode: resumeContext.instructionMode,
+   });
++  recordPendingContextRecovery(
++    entry,
++    command.threadId,
++    resumed.contextLost === true
++      ? {
++          previousProviderThreadId: resumeContext.providerThreadId,
++          newProviderThreadId: resumed.providerThreadId,
++        }
++      : null,
++  );
+ }
+ 
+ export async function startThread(
+@@ -380,6 +424,7 @@ async function runSubmittedTurn(
+     additionalWorkspaceWriteRoots: readonly string[];
+     additionalDirectories: readonly string[];
+   },
++  recoveryContext?: string,
+ ): Promise<void> {
+   const result = await entry.runtime.runTurn({
+     ...workspaceRoots,
+@@ -389,6 +434,7 @@ async function runSubmittedTurn(
+     options: command.options,
+     contributedEnv: command.resumeContext.contributedEnv,
+     instructions: command.resumeContext.instructions,
++    ...(recoveryContext !== undefined ? { recoveryContext } : {}),
+   });
+   if (result.status === "unconfirmed") {
+     throw new CommandDispatchError(
+@@ -406,6 +452,7 @@ async function steerSubmittedTurn(
+     additionalWorkspaceWriteRoots: readonly string[];
+     additionalDirectories: readonly string[];
+   },
++  recoveryContext?: string,
+ ): Promise<void> {
+   let targetTurnId = expectedTurnId;
+   let activeTurnId: string | null = null;
+@@ -436,7 +483,7 @@ async function steerSubmittedTurn(
+     }
+     const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
+     if (liveTurnId === null) {
+-      return runSubmittedTurn(command, entry, workspaceRoots);
++      return runSubmittedTurn(command, entry, workspaceRoots, recoveryContext);
+     }
+     if (liveTurnId === targetTurnId) {
+       break;
+@@ -506,6 +553,7 @@ async function deliverSubmittedTurn(
+   command: TurnSubmitCommand,
+   entry: RuntimeEntry,
+   options: CommandDispatchOptions,
++  recoveryContext?: string,
+ ): Promise<void> {
+   const workspaceRoots =
+     await options.runtimeManager.resolveThreadWorkspaceRoots({
+@@ -516,9 +564,44 @@ async function deliverSubmittedTurn(
+     });
+   const resolvedTurnId = await resolveSubmittedTurnTarget(command, entry);
+   if (command.target.mode === "start" || resolvedTurnId === null) {
+-    return runSubmittedTurn(command, entry, workspaceRoots);
++    return runSubmittedTurn(command, entry, workspaceRoots, recoveryContext);
++  }
++  return steerSubmittedTurn(
++    command,
++    entry,
++    resolvedTurnId,
++    workspaceRoots,
++    recoveryContext,
++  );
++}
++
++async function resolveThreadRecoveryContext(args: {
++  command: TurnSubmitCommand;
++  entry: RuntimeEntry;
++  options: CommandDispatchOptions;
++}): Promise<string | undefined> {
++  const pending = getPendingContextRecovery(args.entry, args.command.threadId);
++  if (!pending || !args.options.fetchThreadRecoveryContext) {
++    return undefined;
++  }
++  try {
++    const response = await args.options.fetchThreadRecoveryContext({
++      threadId: args.command.threadId,
++      excludeRequestId: args.command.requestId,
++      previousProviderThreadId: pending.previousProviderThreadId,
++      newProviderThreadId: pending.newProviderThreadId,
++    });
++    return response.recoveryContext ?? undefined;
++  } catch (error) {
++    args.options.logger.warn(
++      {
++        err: error,
++        threadId: args.command.threadId,
++      },
++      "Failed to fetch thread recovery context after session loss; continuing without history",
++    );
++    return undefined;
+   }
+-  return steerSubmittedTurn(command, entry, resolvedTurnId, workspaceRoots);
+ }
+ 
+ export async function submitTurn(
+@@ -543,7 +626,13 @@ export async function submitTurn(
+       entry,
+       options,
+     });
+-    await deliverSubmittedTurn(stagedCommand, entry, options);
++    const recoveryContext = await resolveThreadRecoveryContext({
++      command: stagedCommand,
++      entry,
++      options,
++    });
++    await deliverSubmittedTurn(stagedCommand, entry, options, recoveryContext);
++    recordPendingContextRecovery(entry, stagedCommand.threadId, null);
+   } catch (error) {
+     if (!isUnconfirmedSubmitError(error)) {
+       await cleanupAfterPostStagingFailure(staged.cleanup);
+diff --git a/apps/host-daemon/src/command-router.ts b/apps/host-daemon/src/command-router.ts
+index f39ca353f864f9fe587b8891a421ee70fcd162c8..831d4b0cd4e845b6734b0ba7684b7caa20d3d188 100644
+--- a/apps/host-daemon/src/command-router.ts
++++ b/apps/host-daemon/src/command-router.ts
+@@ -66,6 +66,7 @@ export interface CommandRouterOptions {
+   desktopBrowserBroker?: CommandDispatchOptions["desktopBrowserBroker"];
+   dataDir: CommandDispatchOptions["dataDir"];
+   fetchProjectAttachment: CommandDispatchOptions["fetchProjectAttachment"];
++  fetchThreadRecoveryContext?: CommandDispatchOptions["fetchThreadRecoveryContext"];
+   skillTreeTransport?: CommandDispatchOptions["skillTreeTransport"];
+   fetchPluginHostArtifact?: CommandDispatchOptions["fetchPluginHostArtifact"];
+   runtimeManager: RuntimeManager;
+@@ -332,6 +333,7 @@ export class CommandRouter {
+   private createDispatchOptions(): CommandDispatchOptions {
+     return {
+       fetchProjectAttachment: this.options.fetchProjectAttachment,
++      fetchThreadRecoveryContext: this.options.fetchThreadRecoveryContext,
+       skillTreeTransport: this.options.skillTreeTransport,
+       fetchPluginHostArtifact: this.options.fetchPluginHostArtifact,
+       pluginHost: this.options.pluginHostManager,
+diff --git a/apps/host-daemon/src/server-client.ts b/apps/host-daemon/src/server-client.ts
+index 6b2680750ac18fab4c8e9397179cff23ddb10c4e..93675b9356ecef7e4b0c41a2fd3131ff69d90f3b 100644
+--- a/apps/host-daemon/src/server-client.ts
++++ b/apps/host-daemon/src/server-client.ts
+@@ -10,6 +10,7 @@ import {
+   hostDaemonInteractiveWithdrawResponseSchema,
+   hostDaemonSessionOpenResponseSchema,
+   hostDaemonSkillTreeManifestSchema,
++  hostDaemonThreadRecoveryContextResponseSchema,
+   hostDaemonToolCallResponseSchema,
+   type HostDaemonInteractiveInterruptResponse,
+   type HostDaemonInteractiveRequestKey,
+@@ -27,6 +28,8 @@ import {
+   type HostDaemonProjectAttachmentContentQuery,
+   type HostDaemonSessionOpenRequest,
+   type HostDaemonSessionOpenResponse,
++  type HostDaemonThreadRecoveryContextRequest,
++  type HostDaemonThreadRecoveryContextResponse,
+   type HostDaemonToolCallRequest,
+   type HostDaemonToolCallResponse,
+   type HostDaemonSkillTreeContentRequest,
+@@ -213,11 +216,21 @@ interface OpenSessionArgs {
+     | Promise<HostDaemonLoadedEnvironment[]>;
+ }
+ 
++export interface FetchThreadRecoveryContextArgs {
++  threadId: string;
++  excludeRequestId?: string;
++  previousProviderThreadId?: string;
++  newProviderThreadId?: string;
++}
++
+ export interface ServerClient {
+   openSession(args: OpenSessionArgs): Promise<HostDaemonSessionOpenResponse>;
+   fetchProjectAttachment(
+     args: FetchProjectAttachmentArgs,
+   ): Promise<FetchedProjectAttachment>;
++  fetchThreadRecoveryContext(
++    args: FetchThreadRecoveryContextArgs,
++  ): Promise<HostDaemonThreadRecoveryContextResponse>;
+   fetchSkillTreeManifest(
+     treeHash: string,
+   ): Promise<HostDaemonSkillTreeManifest>;
+@@ -579,6 +592,40 @@ export function createServerClient(
+       return hostDaemonToolCallResponseSchema.parse(await response.json());
+     },
+ 
++    async fetchThreadRecoveryContext(
++      args: FetchThreadRecoveryContextArgs,
++    ): Promise<HostDaemonThreadRecoveryContextResponse> {
++      const payload: HostDaemonThreadRecoveryContextRequest = {
++        sessionId: requireSessionId(),
++        threadId: args.threadId,
++        ...(args.excludeRequestId !== undefined
++          ? { excludeRequestId: args.excludeRequestId }
++          : {}),
++        ...(args.previousProviderThreadId !== undefined
++          ? { previousProviderThreadId: args.previousProviderThreadId }
++          : {}),
++        ...(args.newProviderThreadId !== undefined
++          ? { newProviderThreadId: args.newProviderThreadId }
++          : {}),
++      };
++      const response = await fetchActive("/session/recovery-context", {
++        signal: AbortSignal.timeout(5_000),
++        method: "POST",
++        body: JSON.stringify(payload),
++      });
++
++      if (!response.ok) {
++        throw await createResponseError(
++          "fetch thread recovery context",
++          response,
++        );
++      }
++
++      return hostDaemonThreadRecoveryContextResponseSchema.parse(
++        await response.json(),
++      );
++    },
++
+     async registerInteractiveRequest(
+       request: PendingInteractionCreate,
+     ): Promise<HostDaemonInteractiveRequestResponse> {
+diff --git a/apps/host-daemon/src/server-connection.test.ts b/apps/host-daemon/src/server-connection.test.ts
+index 04bfdc695038ffb12efc080b3c767ae1344013fe..a3eea24b468f96810a823853fc94e8ebed0408d5 100644
+--- a/apps/host-daemon/src/server-connection.test.ts
++++ b/apps/host-daemon/src/server-connection.test.ts
+@@ -120,6 +120,7 @@ function createServerClientFixture(args: CreateServerClientFixtureArgs = {}) {
+     fetchPluginHostArtifact: unused,
+     postEvents: unused,
+     callTool: unused,
++    fetchThreadRecoveryContext: unused,
+     registerInteractiveRequest: unused,
+     interruptInteractiveRequests: unused,
+     withdrawInteractiveRequest: unused,
+diff --git a/apps/host-daemon/src/server-connection.ts b/apps/host-daemon/src/server-connection.ts
+index 57bdf52b9707c5dffa8f6abffed227ae0525e2e7..b570f28f873fe0ecefa83eb8485d6656f6524fe7 100644
+--- a/apps/host-daemon/src/server-connection.ts
++++ b/apps/host-daemon/src/server-connection.ts
+@@ -65,6 +65,7 @@ interface ServerMessagePayloadSummary {
+ export type ServerSessionInvalidationSource =
+   | "callTool"
+   | "fetchProjectAttachment"
++  | "fetchThreadRecoveryContext"
+   | "fetchSkillTree"
+   | "fetchPluginHostArtifact"
+   | "interruptInteractiveRequests"
+diff --git a/apps/server/src/internal/session.ts b/apps/server/src/internal/session.ts
+index 87d0cdf23d75e8a122762d4918a55c8d0125e285..049eca0178e7a2bf4178eb773c7ccda44d0dcf77 100644
+--- a/apps/server/src/internal/session.ts
++++ b/apps/server/src/internal/session.ts
+@@ -12,6 +12,7 @@ import {
+ import {
+   HOST_DAEMON_PROTOCOL_VERSION,
+   hostDaemonProjectAttachmentContentQuerySchema,
++  hostDaemonThreadRecoveryContextRequestSchema,
+   isCompatibleHostDaemonProtocolVersion,
+   hostDaemonSessionOpenRequestSchema,
+   SERVER_MOVED_ERROR_CODE,
+@@ -19,7 +20,7 @@ import {
+   type HostDaemonInternalSchema,
+   type ServerMovedErrorDetails,
+ } from "@bb/host-daemon-contract";
+-import { classifyMachineKind } from "@bb/domain";
++import { classifyMachineKind, threadScope } from "@bb/domain";
+ import type { Hono } from "hono";
+ import { z } from "zod";
+ import type { AppDeps } from "../types.js";
+@@ -36,6 +37,8 @@ import {
+ } from "./auth.js";
+ import { requireAuthenticatedDaemonSession } from "./session-state.js";
+ import { createAttachmentContentResponse } from "../services/projects/attachments.js";
++import { appendThreadEvent } from "../services/threads/thread-events.js";
++import { buildThreadRecoveryContext } from "../services/threads/thread-recovery-context.js";
+ import { handleHostSessionOpened } from "./session-owner-side-effects.js";
+ import { resolveReportedConnectMachineId } from "./hosts.js";
+ import { getTrustedRemoteAddress } from "../request-context.js";
+@@ -153,7 +156,7 @@ export function registerInternalSessionRoutes(
+       });
+     }
+   });
+-  const { get } = typedRoutes<HostDaemonInternalSchema>(app, {
++  const { get, post } = typedRoutes<HostDaemonInternalSchema>(app, {
+     onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
+   });
+ 
+@@ -371,4 +374,62 @@ export function registerInternalSessionRoutes(
+       });
+     },
+   );
++
++  post(
++    "/session/recovery-context",
++    hostDaemonThreadRecoveryContextRequestSchema,
++    async (context, body) => {
++      const session = requireAuthenticatedDaemonSession({
++        context,
++        db: deps.db,
++        sessionId: body.sessionId,
++      });
++
++      const { environment, thread } = requirePublicThreadEnvironment(
++        deps.db,
++        body.threadId,
++      );
++      if (environment.hostId !== session.hostId) {
++        throw new ApiError(
++          403,
++          "forbidden",
++          "Host is not assigned to thread environment",
++        );
++      }
++
++      const recovered = buildThreadRecoveryContext(deps.db, {
++        threadId: thread.id,
++        ...(body.excludeRequestId !== undefined
++          ? { excludeRequestId: body.excludeRequestId }
++          : {}),
++      });
++
++      if (recovered !== null && body.newProviderThreadId !== undefined) {
++        const turnWord = recovered.includedTurns === 1 ? "turn" : "turns";
++        const summary =
++          recovered.omittedTurns > 0
++            ? `Restored ${recovered.includedTurns} of ${recovered.totalTurns} turns from BB history into the fresh session (${recovered.omittedTurns} earlier omitted).`
++            : `Restored ${recovered.includedTurns} ${turnWord} from BB history into the fresh session.`;
++        appendThreadEvent(deps, {
++          threadId: thread.id,
++          environmentId: environment.id,
++          providerThreadId: body.newProviderThreadId,
++          type: "provider/warning",
++          scope: threadScope(),
++          data: {
++            providerThreadId: body.newProviderThreadId,
++            category: "general",
++            summary,
++          },
++        });
++      }
++
++      return context.json({
++        recoveryContext: recovered?.text ?? null,
++        includedTurns: recovered?.includedTurns ?? 0,
++        omittedTurns: recovered?.omittedTurns ?? 0,
++        totalTurns: recovered?.totalTurns ?? 0,
++      });
++    },
++  );
+ }
+diff --git a/apps/server/src/services/threads/thread-recovery-context.ts b/apps/server/src/services/threads/thread-recovery-context.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6402a56458dd2086d3b7e35853759769a839b415
+--- /dev/null
++++ b/apps/server/src/services/threads/thread-recovery-context.ts
+@@ -0,0 +1,496 @@
++import { and, asc, eq, gt, max, sql } from "drizzle-orm";
++import {
++  events,
++  getThread,
++  type DbQueryConnection,
++  type StoredEventRow,
++} from "@bb/db";
++import {
++  isStandaloneBuiltinCompactCommand,
++  promptInputSchema,
++  THREAD_CONTEXT_CLEAR_OPERATION,
++  type PromptInput,
++  type ThreadEvent,
++  type ThreadEventType,
++} from "@bb/domain";
++import { z } from "zod";
++import { parseStoredEvent } from "./thread-data.js";
++
++const legacyPromptInputArraySchema = z.array(promptInputSchema);
++
++export const DEFAULT_MAX_RECOVERY_CHARS = 24_000;
++const MAX_FIRST_USER_CHARS = 3_000;
++const MAX_MESSAGE_CHARS = 4_000;
++const MAX_FAILED_COMMAND_CHARS = 200;
++const MAX_FAILED_OUTPUT_CHARS = 300;
++const MAX_TOUCHED_FILES = 40;
++const MAX_RECOVERY_EVENT_ROWS = 4_000;
++
++const RECOVERY_EVENT_TYPES: readonly ThreadEventType[] = [
++  "client/thread/start",
++  "client/turn/start",
++  "client/turn/requested",
++  "client/turn/rejected",
++  "item/completed",
++  "thread/compacted",
++  "thread/goal/updated",
++];
++
++export interface BuildThreadRecoveryContextArgs {
++  threadId: string;
++  excludeRequestId?: string;
++  maxChars?: number;
++}
++
++export interface ThreadRecoveryContextResult {
++  text: string;
++  includedTurns: number;
++  omittedTurns: number;
++  totalTurns: number;
++}
++
++interface RecoveryTurn {
++  index: number;
++  compactedBefore: boolean;
++  userText: string;
++  editedFiles: string[];
++  failedCommands: string[];
++  assistantMessages: string[];
++}
++
++interface ActiveGoalSummary {
++  objective: string;
++  status: string;
++}
++
++function clampMiddle(text: string, maxChars: number): string {
++  const trimmed = text.trim();
++  if (trimmed.length <= maxChars) {
++    return trimmed;
++  }
++  const marker = "\n...[truncated]...\n";
++  if (maxChars <= marker.length + 20) {
++    return trimmed.slice(0, Math.max(0, maxChars));
++  }
++  const available = maxChars - marker.length;
++  const headLen = Math.ceil(available * 0.65);
++  const tailLen = available - headLen;
++  return `${trimmed.slice(0, headLen).trimEnd()}${marker}${trimmed.slice(trimmed.length - tailLen).trimStart()}`;
++}
++
++function clampTail(text: string, maxChars: number): string {
++  const trimmed = text.trim();
++  if (trimmed.length <= maxChars) {
++    return trimmed;
++  }
++  const prefix = "...";
++  if (maxChars <= prefix.length) {
++    return trimmed.slice(trimmed.length - maxChars);
++  }
++  return `${prefix}${trimmed.slice(trimmed.length - (maxChars - prefix.length)).trimStart()}`;
++}
++
++function formatPromptInput(input: readonly PromptInput[]): string {
++  const parts: string[] = [];
++  for (const item of input) {
++    switch (item.type) {
++      case "text": {
++        const text = item.text.trim();
++        if (text.length > 0) {
++          parts.push(text);
++        }
++        break;
++      }
++      case "image":
++        parts.push(`[attached image: ${item.url}]`);
++        break;
++      case "localImage":
++        parts.push(`[attached image: ${item.path}]`);
++        break;
++      case "localFile":
++        parts.push(`[attached file: ${item.name ?? item.path}]`);
++        break;
++    }
++  }
++  return parts.join("\n").trim();
++}
++
++function findRecoveryBoundarySequence(
++  db: DbQueryConnection,
++  threadId: string,
++): number {
++  const opClear = db
++    .select({ sequence: max(events.sequence) })
++    .from(events)
++    .where(
++      and(
++        eq(events.threadId, threadId),
++        eq(events.type, "system/operation"),
++        sql`json_extract(${events.data}, '$.operation') = ${THREAD_CONTEXT_CLEAR_OPERATION}`,
++        sql`json_extract(${events.data}, '$.status') = 'completed'`,
++      ),
++    )
++    .get();
++
++  const providerClear = db
++    .select({ sequence: max(events.sequence) })
++    .from(events)
++    .where(
++      and(
++        eq(events.threadId, threadId),
++        eq(events.type, "thread/context/cleared"),
++      ),
++    )
++    .get();
++
++  return Math.max(opClear?.sequence ?? 0, providerClear?.sequence ?? 0);
++}
++
++function listRecoveryEventRows(
++  db: DbQueryConnection,
++  threadId: string,
++  afterSequence: number,
++): StoredEventRow[] {
++  const rows: StoredEventRow[] = [];
++  for (const eventType of RECOVERY_EVENT_TYPES) {
++    const batch = db
++      .select()
++      .from(events)
++      .where(
++        and(
++          eq(events.threadId, threadId),
++          eq(events.type, eventType),
++          gt(events.sequence, afterSequence),
++        ),
++      )
++      .orderBy(asc(events.sequence))
++      .limit(MAX_RECOVERY_EVENT_ROWS)
++      .all();
++    rows.push(...batch);
++  }
++  rows.sort((a, b) => a.sequence - b.sequence);
++  if (rows.length > MAX_RECOVERY_EVENT_ROWS) {
++    return rows.slice(rows.length - MAX_RECOVERY_EVENT_ROWS);
++  }
++  return rows;
++}
++
++function safeParseEvent(row: StoredEventRow): ThreadEvent | null {
++  try {
++    return parseStoredEvent(row);
++  } catch {
++    return null;
++  }
++}
++
++function extractTurns(
++  parsedEvents: readonly ThreadEvent[],
++  excludeRequestId: string | undefined,
++): {
++  turns: RecoveryTurn[];
++  touchedFiles: string[];
++  activeGoal: ActiveGoalSummary | null;
++} {
++  const excludedRequestIds = new Set<string>();
++  if (excludeRequestId !== undefined) {
++    excludedRequestIds.add(excludeRequestId);
++  }
++  for (const event of parsedEvents) {
++    if (event.type === "client/turn/rejected") {
++      excludedRequestIds.add(event.requestId);
++    }
++  }
++
++  const turns: RecoveryTurn[] = [];
++  const touchedFilesSet = new Set<string>();
++  const seenRequestIds = new Set<string>();
++  let currentTurn: RecoveryTurn | null = null;
++  let pendingCompaction = false;
++  let activeGoal: ActiveGoalSummary | null = null;
++
++  const startTurn = (userText: string): RecoveryTurn => {
++    const turn: RecoveryTurn = {
++      index: turns.length + 1,
++      compactedBefore: pendingCompaction,
++      userText,
++      editedFiles: [],
++      failedCommands: [],
++      assistantMessages: [],
++    };
++    pendingCompaction = false;
++    turns.push(turn);
++    currentTurn = turn;
++    return turn;
++  };
++
++  const ensureCurrentTurn = (): RecoveryTurn => {
++    if (currentTurn !== null) {
++      return currentTurn;
++    }
++    return startTurn("");
++  };
++
++  for (const event of parsedEvents) {
++    switch (event.type) {
++      case "thread/goal/updated":
++        activeGoal = {
++          objective: event.objective.trim(),
++          status: event.status,
++        };
++        break;
++      case "thread/compacted":
++        pendingCompaction = true;
++        break;
++      case "client/turn/requested": {
++        if (
++          excludedRequestIds.has(event.requestId) ||
++          seenRequestIds.has(event.requestId) ||
++          isStandaloneBuiltinCompactCommand(event.input)
++        ) {
++          break;
++        }
++        seenRequestIds.add(event.requestId);
++        const text = formatPromptInput(event.input);
++        if (text.length > 0) {
++          startTurn(text);
++        }
++        break;
++      }
++      case "client/thread/start":
++      case "client/turn/start": {
++        if (!("input" in event)) {
++          break;
++        }
++        const parsedInput = legacyPromptInputArraySchema.safeParse(event.input);
++        if (
++          !parsedInput.success ||
++          isStandaloneBuiltinCompactCommand(parsedInput.data)
++        ) {
++          break;
++        }
++        const text = formatPromptInput(parsedInput.data);
++        if (text.length > 0) {
++          startTurn(text);
++        }
++        break;
++      }
++      case "item/completed": {
++        const item = event.item;
++        if ("parentToolCallId" in item && item.parentToolCallId !== undefined) {
++          break;
++        }
++        if (item.type === "agentMessage") {
++          const text = item.text.trim();
++          if (text.length > 0) {
++            ensureCurrentTurn().assistantMessages.push(text);
++          }
++        } else if (item.type === "fileChange") {
++          const turn = ensureCurrentTurn();
++          for (const change of item.changes) {
++            const targetPath = change.movePath ?? change.path;
++            touchedFilesSet.add(targetPath);
++            if (!turn.editedFiles.includes(targetPath)) {
++              turn.editedFiles.push(targetPath);
++            }
++          }
++        } else if (
++          item.type === "commandExecution" &&
++          (item.status === "failed" ||
++            (item.exitCode !== undefined && item.exitCode !== 0))
++        ) {
++          const cmd = clampMiddle(item.command, MAX_FAILED_COMMAND_CHARS);
++          const exitLabel =
++            item.exitCode !== undefined ? `exit ${item.exitCode}` : "failed";
++          const outputTail =
++            item.aggregatedOutput && item.aggregatedOutput.trim().length > 0
++              ? ` | ${clampTail(item.aggregatedOutput, MAX_FAILED_OUTPUT_CHARS)}`
++              : "";
++          ensureCurrentTurn().failedCommands.push(
++            `${cmd} (${exitLabel})${outputTail}`,
++          );
++        }
++        break;
++      }
++      default:
++        break;
++    }
++  }
++
++  const nonEmptyTurns = turns.filter(
++    (turn) =>
++      turn.userText.length > 0 ||
++      turn.assistantMessages.length > 0 ||
++      turn.editedFiles.length > 0 ||
++      turn.failedCommands.length > 0,
++  );
++  nonEmptyTurns.forEach((turn, idx) => {
++    turn.index = idx + 1;
++  });
++
++  return {
++    turns: nonEmptyTurns,
++    touchedFiles: Array.from(touchedFilesSet),
++    activeGoal,
++  };
++}
++
++function formatTurn(turn: RecoveryTurn, isFirstTurn: boolean): string {
++  const lines: string[] = [];
++  lines.push(`### Turn #${turn.index}`);
++  if (turn.compactedBefore) {
++    lines.push("[earlier provider compaction occurred before this turn]");
++  }
++  if (turn.userText.length > 0) {
++    const userLimit = isFirstTurn ? MAX_FIRST_USER_CHARS : MAX_MESSAGE_CHARS;
++    lines.push(`User: ${clampMiddle(turn.userText, userLimit)}`);
++  }
++  if (turn.editedFiles.length > 0) {
++    lines.push(`Edited files: ${turn.editedFiles.slice(0, 20).join(", ")}`);
++  }
++  if (turn.failedCommands.length > 0) {
++    const shown = turn.failedCommands.slice(-3);
++    lines.push(`Failed commands: ${shown.join(" ; ")}`);
++  }
++  if (turn.assistantMessages.length > 0) {
++    const combinedAssistant = turn.assistantMessages.join("\n\n");
++    lines.push(`Assistant: ${clampMiddle(combinedAssistant, MAX_MESSAGE_CHARS)}`);
++  }
++  return lines.join("\n");
++}
++
++export function buildThreadRecoveryContext(
++  db: DbQueryConnection,
++  args: BuildThreadRecoveryContextArgs,
++): ThreadRecoveryContextResult | null {
++  const thread = getThread(db, args.threadId);
++  if (!thread) {
++    return null;
++  }
++
++  const maxChars = Math.max(2_000, args.maxChars ?? DEFAULT_MAX_RECOVERY_CHARS);
++  const boundarySeq = findRecoveryBoundarySequence(db, args.threadId);
++  const rows = listRecoveryEventRows(db, args.threadId, boundarySeq);
++  if (rows.length === 0) {
++    return null;
++  }
++
++  const parsedEvents: ThreadEvent[] = [];
++  for (const row of rows) {
++    const parsed = safeParseEvent(row);
++    if (parsed !== null) {
++      parsedEvents.push(parsed);
++    }
++  }
++
++  const { turns, touchedFiles, activeGoal } = extractTurns(
++    parsedEvents,
++    args.excludeRequestId,
++  );
++  if (turns.length === 0) {
++    return null;
++  }
++
++  const headerLines: string[] = [
++    "<recovered_thread_history>",
++    "The previous provider session could not be restored, so BB started a fresh session and reconstructed this thread history from BB's database.",
++    "Verify live workspace files and git state before assuming earlier observations still hold, then answer the user's latest message below.",
++  ];
++  const title = thread.title?.trim() || thread.titleFallback?.trim();
++  if (title) {
++    headerLines.push(`Thread title: ${title}`);
++  }
++  if (activeGoal && activeGoal.objective.length > 0) {
++    headerLines.push(
++      `Active goal (${activeGoal.status}): ${clampMiddle(activeGoal.objective, 500)}`,
++    );
++  }
++  if (touchedFiles.length > 0) {
++    const shownFiles = touchedFiles.slice(0, MAX_TOUCHED_FILES);
++    const overflow =
++      touchedFiles.length > MAX_TOUCHED_FILES
++        ? ` (+${touchedFiles.length - MAX_TOUCHED_FILES} more)`
++        : "";
++    headerLines.push(
++      `Files modified in this thread: ${shownFiles.join(", ")}${overflow}`,
++    );
++  }
++
++  const header = `${headerLines.join("\n")}\n\n`;
++  const footer = "\n</recovered_thread_history>";
++  const bodyBudget = Math.max(500, maxChars - header.length - footer.length);
++
++  const formattedTurns = turns.map((turn, idx) => formatTurn(turn, idx === 0));
++  const selectedIndices = new Set<number>();
++  let usedChars = 0;
++
++  if (turns.length === 1) {
++    selectedIndices.add(0);
++    const single = clampMiddle(formattedTurns[0] ?? "", bodyBudget);
++    return {
++      text: `${header}${single}${footer}`,
++      includedTurns: 1,
++      omittedTurns: 0,
++      totalTurns: 1,
++    };
++  }
++
++  const separatorReserve = 96;
++  const firstFormatted = formattedTurns[0] ?? "";
++  const lastIndex = turns.length - 1;
++  const lastFormatted = formattedTurns[lastIndex] ?? "";
++
++  if (firstFormatted.length + lastFormatted.length + separatorReserve <= bodyBudget) {
++    selectedIndices.add(0);
++    selectedIndices.add(lastIndex);
++    usedChars = firstFormatted.length + lastFormatted.length + 2;
++
++    for (let i = lastIndex - 1; i >= 1; i -= 1) {
++      const candidate = formattedTurns[i] ?? "";
++      const omissionNeeded = i > 1;
++      const needed = candidate.length + 2 + (omissionNeeded ? separatorReserve : 0);
++      if (usedChars + needed > bodyBudget) {
++        break;
++      }
++      selectedIndices.add(i);
++      usedChars += candidate.length + 2;
++    }
++  } else {
++    selectedIndices.add(lastIndex);
++  }
++
++  const orderedSelected = Array.from(selectedIndices).sort((a, b) => a - b);
++  const bodySections: string[] = [];
++  let prevIdx = -1;
++  for (const idx of orderedSelected) {
++    if (prevIdx !== -1 && idx > prevIdx + 1) {
++      const omittedCount = idx - prevIdx - 1;
++      const fromTurn = prevIdx + 2;
++      const toTurn = idx;
++      bodySections.push(
++        `[... ${omittedCount} earlier turn${omittedCount === 1 ? "" : "s"} omitted (turns #${fromTurn}..#${toTurn}) ...]`,
++      );
++    } else if (prevIdx === -1 && idx > 0) {
++      const omittedCount = idx;
++      bodySections.push(
++        `[... ${omittedCount} earlier turn${omittedCount === 1 ? "" : "s"} omitted (turns #1..#${idx}) ...]`,
++      );
++    }
++    const section =
++      orderedSelected.length === 1
++        ? clampMiddle(formattedTurns[idx] ?? "", bodyBudget - 80)
++        : (formattedTurns[idx] ?? "");
++    bodySections.push(section);
++    prevIdx = idx;
++  }
++
++  const text = `${header}${bodySections.join("\n\n")}${footer}`;
++  const includedTurns = orderedSelected.length;
++  const omittedTurns = turns.length - includedTurns;
++
++  return {
++    text,
++    includedTurns,
++    omittedTurns,
++    totalTurns: turns.length,
++  };
++}
+diff --git a/apps/server/test/threads/thread-recovery-context.test.ts b/apps/server/test/threads/thread-recovery-context.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d8cc0e0e21d680e97095f353c6a3f5d83a51824
+--- /dev/null
++++ b/apps/server/test/threads/thread-recovery-context.test.ts
+@@ -0,0 +1,498 @@
++import { listEvents } from "@bb/db/testing";
++import {
++  THREAD_CONTEXT_CLEAR_OPERATION,
++  threadScope,
++  turnRequestEventDataSchema,
++  turnScope,
++  type PromptInput,
++} from "@bb/domain";
++import { describe, expect, it } from "vitest";
++import { buildThreadRecoveryContext } from "../../src/services/threads/thread-recovery-context.js";
++import { internalAuthHeaders } from "../helpers/commands.js";
++import {
++  seedEnvironment,
++  seedHostSession,
++  seedProjectWithSource,
++  seedStoredEvent,
++  seedThread,
++} from "../helpers/seed.js";
++import { withTestHarness } from "../helpers/test-app.js";
++
++function makeRequestId(index: number): string {
++  const alphabet = "23456789abcdefghijkmnpqrstuvwxyz";
++  const suffix = alphabet[index % alphabet.length]!.repeat(10);
++  return `creq_${suffix}`;
++}
++
++function makeTurnRequestData(args: {
++  requestId: string;
++  text?: string;
++  input?: PromptInput[];
++}): Record<string, unknown> {
++  return turnRequestEventDataSchema.parse({
++    direction: "outbound",
++    requestId: args.requestId,
++    source: "tell",
++    initiator: "user",
++    senderThreadId: null,
++    input: args.input ?? [{ type: "text", text: args.text ?? "", mentions: [] }],
++    target: { kind: "thread-start" },
++    request: {
++      method: "turn/start",
++      params: {},
++    },
++    execution: {
++      model: "gemini-4",
++      serviceTier: "default",
++      reasoningLevel: "high",
++      permissionMode: "accept-edits",
++      source: "client/turn/requested",
++    },
++  });
++}
++
++describe("thread recovery context", () => {
++  it("reconstructs turns, edited files, failed commands, and excludes current and rejected requests", async () => {
++    await withTestHarness(async (harness) => {
++      const { host } = seedHostSession(harness.deps, {
++        id: "host-recovery-1",
++      });
++      const { project } = seedProjectWithSource(harness.deps, {
++        hostId: host.id,
++      });
++      const environment = seedEnvironment(harness.deps, {
++        hostId: host.id,
++        projectId: project.id,
++      });
++      const thread = seedThread(harness.deps, {
++        projectId: project.id,
++        environmentId: environment.id,
++        title: "Investigate ACP session restore",
++      });
++
++      let seq = 1;
++      const append = (
++        type: Parameters<typeof seedStoredEvent>[1]["type"],
++        scope: Parameters<typeof seedStoredEvent>[1]["scope"],
++        data: Record<string, unknown>,
++        extra?: { itemId?: string; itemKind?: Parameters<typeof seedStoredEvent>[1]["itemKind"]; parentToolCallId?: string },
++      ) => {
++        seedStoredEvent(harness.deps, {
++          threadId: thread.id,
++          environmentId: environment.id,
++          providerThreadId: "old-prov-session",
++          scope,
++          sequence: seq++,
++          type,
++          data,
++          ...extra,
++        });
++      };
++
++      const req1 = makeRequestId(1);
++      const reqRejected = makeRequestId(2);
++      const reqCompact = makeRequestId(3);
++      const req2 = makeRequestId(4);
++      const reqCurrent = makeRequestId(5);
++
++      append(
++        "client/turn/requested",
++        threadScope(),
++        makeTurnRequestData({
++          requestId: req1,
++          text: "Why did agy acp lose my previous session?",
++        }),
++      );
++      append(
++        "item/completed",
++        turnScope("turn-1"),
++        {
++          providerThreadId: "old-prov-session",
++          item: {
++            id: "fc-1",
++            type: "fileChange",
++            changes: [{ path: "packages/provider-bridge-acp/src/bridge/bridge.ts", kind: "update" }],
++            status: "completed",
++            approvalStatus: null,
++          },
++        },
++        { itemId: "fc-1", itemKind: "fileChange" },
++      );
++      append(
++        "item/completed",
++        turnScope("turn-1"),
++        {
++          providerThreadId: "old-prov-session",
++          item: {
++            id: "cmd-1",
++            type: "commandExecution",
++            command: "pnpm test",
++            cwd: "/repo",
++            status: "failed",
++            approvalStatus: null,
++            exitCode: 1,
++            aggregatedOutput: "FAIL bridge.test.ts: expected true to be false",
++          },
++        },
++        { itemId: "cmd-1", itemKind: "commandExecution" },
++      );
++      append(
++        "item/completed",
++        turnScope("turn-1"),
++        {
++          providerThreadId: "old-prov-session",
++          item: {
++            id: "nested-msg",
++            type: "agentMessage",
++            text: "Nested subagent chatter that should not leak",
++            parentToolCallId: "parent-call-1",
++          },
++        },
++        { itemId: "nested-msg", itemKind: "agentMessage", parentToolCallId: "parent-call-1" },
++      );
++      append(
++        "item/completed",
++        turnScope("turn-1"),
++        {
++          providerThreadId: "old-prov-session",
++          item: {
++            id: "msg-1",
++            type: "agentMessage",
++            text: "Discovery sessions were never deleted and hit the 500 cap.",
++          },
++        },
++        { itemId: "msg-1", itemKind: "agentMessage" },
++      );
++      append(
++        "client/turn/requested",
++        threadScope(),
++        makeTurnRequestData({
++          requestId: reqRejected,
++          text: "Rejected message should not appear",
++        }),
++      );
++      append("client/turn/rejected", threadScope(), {
++        requestId: reqRejected,
++        reason: "thread_busy",
++        message: "thread busy",
++      });
++      append(
++        "client/turn/requested",
++        threadScope(),
++        makeTurnRequestData({
++          requestId: reqCompact,
++          input: [
++            {
++              type: "text",
++              text: "/compact",
++              mentions: [
++                {
++                  start: 0,
++                  end: "/compact".length,
++                  resource: {
++                    kind: "command",
++                    trigger: "/",
++                    name: "compact",
++                    source: "command",
++                    origin: "builtin",
++                    label: "compact",
++                    argumentHint: null,
++                  },
++                },
++              ],
++            },
++          ],
++        }),
++      );
++      append("thread/compacted", turnScope("turn-compact"), {
++        providerThreadId: "old-prov-session",
++      });
++      append(
++        "client/turn/requested",
++        threadScope(),
++        makeTurnRequestData({
++          requestId: req2,
++          text: "Now design level 2 recovery.",
++        }),
++      );
++      append(
++        "item/completed",
++        turnScope("turn-2"),
++        {
++          providerThreadId: "old-prov-session",
++          item: {
++            id: "msg-2",
++            type: "agentMessage",
++            text: "Proposed on-demand pull via /session/recovery-context.",
++          },
++        },
++        { itemId: "msg-2", itemKind: "agentMessage" },
++      );
++      append(
++        "client/turn/requested",
++        threadScope(),
++        makeTurnRequestData({
++          requestId: reqCurrent,
++          text: "Go ahead and implement option A.",
++        }),
++      );
++
++      const result = buildThreadRecoveryContext(harness.deps.db, {
++        threadId: thread.id,
++        excludeRequestId: reqCurrent,
++      });
++
++      expect(result).not.toBeNull();
++      expect(result?.includedTurns).toBe(2);
++      expect(result?.omittedTurns).toBe(0);
++      expect(result?.totalTurns).toBe(2);
++      expect(result?.text).toContain("<recovered_thread_history>");
++      expect(result?.text).toContain("</recovered_thread_history>");
++      expect(result?.text).toContain("Thread title: Investigate ACP session restore");
++      expect(result?.text).toContain("packages/provider-bridge-acp/src/bridge/bridge.ts");
++      expect(result?.text).toContain("pnpm test (exit 1)");
++      expect(result?.text).toContain("Discovery sessions were never deleted");
++      expect(result?.text).toContain("[earlier provider compaction occurred before this turn]");
++      expect(result?.text).toContain("Proposed on-demand pull");
++      expect(result?.text).not.toContain("Rejected message should not appear");
++      expect(result?.text).not.toContain("Nested subagent chatter");
++      expect(result?.text).not.toContain("Go ahead and implement option A.");
++    });
++  });
++
++  it("stops at the latest context clear boundary", async () => {
++    await withTestHarness(async (harness) => {
++      const { host } = seedHostSession(harness.deps, {
++        id: "host-recovery-clear",
++      });
++      const { project } = seedProjectWithSource(harness.deps, {
++        hostId: host.id,
++      });
++      const environment = seedEnvironment(harness.deps, {
++        hostId: host.id,
++        projectId: project.id,
++      });
++      const thread = seedThread(harness.deps, {
++        projectId: project.id,
++        environmentId: environment.id,
++      });
++
++      seedStoredEvent(harness.deps, {
++        threadId: thread.id,
++        environmentId: environment.id,
++        scope: threadScope(),
++        sequence: 1,
++        type: "client/turn/requested",
++        data: makeTurnRequestData({
++          requestId: makeRequestId(6),
++          text: "Old secret context before clear",
++        }),
++      });
++      seedStoredEvent(harness.deps, {
++        threadId: thread.id,
++        environmentId: environment.id,
++        scope: threadScope(),
++        sequence: 2,
++        type: "system/operation",
++        data: {
++          operation: THREAD_CONTEXT_CLEAR_OPERATION,
++          operationId: "op-clear-1",
++          status: "completed",
++          message: "Context cleared",
++        },
++      });
++
++      expect(
++        buildThreadRecoveryContext(harness.deps.db, { threadId: thread.id }),
++      ).toBeNull();
++
++      seedStoredEvent(harness.deps, {
++        threadId: thread.id,
++        environmentId: environment.id,
++        scope: threadScope(),
++        sequence: 3,
++        type: "client/turn/requested",
++        data: makeTurnRequestData({
++          requestId: makeRequestId(7),
++          text: "Fresh question after clear",
++        }),
++      });
++
++      const afterClear = buildThreadRecoveryContext(harness.deps.db, {
++        threadId: thread.id,
++      });
++      expect(afterClear?.includedTurns).toBe(1);
++      expect(afterClear?.text).toContain("Fresh question after clear");
++      expect(afterClear?.text).not.toContain("Old secret context before clear");
++    });
++  });
++
++  it("enforces maxChars with anchor first turn and newest tail turns", async () => {
++    await withTestHarness(async (harness) => {
++      const { host } = seedHostSession(harness.deps, {
++        id: "host-recovery-budget",
++      });
++      const { project } = seedProjectWithSource(harness.deps, {
++        hostId: host.id,
++      });
++      const environment = seedEnvironment(harness.deps, {
++        hostId: host.id,
++        projectId: project.id,
++      });
++      const thread = seedThread(harness.deps, {
++        projectId: project.id,
++        environmentId: environment.id,
++      });
++
++      let seq = 1;
++      for (let i = 1; i <= 10; i += 1) {
++        seedStoredEvent(harness.deps, {
++          threadId: thread.id,
++          environmentId: environment.id,
++          scope: threadScope(),
++          sequence: seq++,
++          type: "client/turn/requested",
++          data: makeTurnRequestData({
++            requestId: makeRequestId(10 + i),
++            text: `Turn ${i} user prompt ${"x".repeat(350)}`,
++          }),
++        });
++        seedStoredEvent(harness.deps, {
++          threadId: thread.id,
++          environmentId: environment.id,
++          providerThreadId: "old-prov",
++          scope: turnScope(`turn-${i}`),
++          sequence: seq++,
++          type: "item/completed",
++          itemId: `msg-${i}`,
++          itemKind: "agentMessage",
++          data: {
++            providerThreadId: "old-prov",
++            item: {
++              id: `msg-${i}`,
++              type: "agentMessage",
++              text: `Turn ${i} assistant reply ${"y".repeat(350)}`,
++            },
++          },
++        });
++      }
++
++      const result = buildThreadRecoveryContext(harness.deps.db, {
++        threadId: thread.id,
++        maxChars: 3_000,
++      });
++
++      expect(result).not.toBeNull();
++      expect(result!.totalTurns).toBe(10);
++      expect(result!.omittedTurns).toBeGreaterThan(0);
++      expect(result!.text.length).toBeLessThanOrEqual(3_100);
++      expect(result!.text).toContain("Turn 1 user prompt");
++      expect(result!.text).toContain("Turn 10 assistant reply");
++      expect(result!.text).toContain("earlier turns omitted");
++    });
++  });
++
++  it("serves recovery context over /internal/session/recovery-context with host ownership check and timeline notice", async () => {
++    await withTestHarness(async (harness) => {
++      const hostA = seedHostSession(harness.deps, {
++        id: "host-recovery-route-a",
++      });
++      const hostB = seedHostSession(harness.deps, {
++        id: "host-recovery-route-b",
++      });
++      const { project } = seedProjectWithSource(harness.deps, {
++        hostId: hostA.host.id,
++      });
++      const environment = seedEnvironment(harness.deps, {
++        hostId: hostA.host.id,
++        projectId: project.id,
++      });
++      const thread = seedThread(harness.deps, {
++        projectId: project.id,
++        environmentId: environment.id,
++      });
++
++      seedStoredEvent(harness.deps, {
++        threadId: thread.id,
++        environmentId: environment.id,
++        scope: threadScope(),
++        sequence: 1,
++        type: "client/turn/requested",
++        data: makeTurnRequestData({
++          requestId: makeRequestId(25),
++          text: "Remember this architectural decision.",
++        }),
++      });
++      seedStoredEvent(harness.deps, {
++        threadId: thread.id,
++        environmentId: environment.id,
++        providerThreadId: "old-prov",
++        scope: turnScope("turn-1"),
++        sequence: 2,
++        type: "item/completed",
++        itemId: "msg-1",
++        itemKind: "agentMessage",
++        data: {
++          providerThreadId: "old-prov",
++          item: {
++            id: "msg-1",
++            type: "agentMessage",
++            text: "Noted: on-demand pull over internal session route.",
++          },
++        },
++      });
++
++      const forbidden = await harness.app.request(
++        "/internal/session/recovery-context",
++        {
++          method: "POST",
++          headers: {
++            ...internalAuthHeaders(harness, { hostId: hostB.host.id }),
++            "content-type": "application/json",
++          },
++          body: JSON.stringify({
++            sessionId: hostB.session.id,
++            threadId: thread.id,
++          }),
++        },
++      );
++      expect(forbidden.status).toBe(403);
++
++      const ok = await harness.app.request(
++        "/internal/session/recovery-context",
++        {
++          method: "POST",
++          headers: {
++            ...internalAuthHeaders(harness, { hostId: hostA.host.id }),
++            "content-type": "application/json",
++          },
++          body: JSON.stringify({
++            sessionId: hostA.session.id,
++            threadId: thread.id,
++            excludeRequestId: makeRequestId(26),
++            previousProviderThreadId: "old-prov",
++            newProviderThreadId: "new-prov",
++          }),
++        },
++      );
++      expect(ok.status).toBe(200);
++      const body = (await ok.json()) as {
++        recoveryContext: string | null;
++        includedTurns: number;
++        omittedTurns: number;
++        totalTurns: number;
++      };
++      expect(body.includedTurns).toBe(1);
++      expect(body.omittedTurns).toBe(0);
++      expect(body.totalTurns).toBe(1);
++      expect(body.recoveryContext).toContain(
++        "Remember this architectural decision.",
++      );
++
++      const stored = listEvents(harness.deps.db, { threadId: thread.id });
++      const warning = stored.find((row) => row.type === "provider/warning");
++      expect(warning).toBeDefined();
++      expect(warning?.data).toContain("Restored 1 turn from BB history");
++    });
++  });
++});
+diff --git a/packages/agent-runtime/src/bridge-protocol-adapter.ts b/packages/agent-runtime/src/bridge-protocol-adapter.ts
+index 498e1bac0c9b265b48177dba1cfc087e099ae6d9..ea40a2b5cc48862af2ec9045cb8ce7fcf39132fe 100644
+--- a/packages/agent-runtime/src/bridge-protocol-adapter.ts
++++ b/packages/agent-runtime/src/bridge-protocol-adapter.ts
+@@ -383,6 +383,9 @@ export function createBridgeProtocolAdapter(
+                 command.options,
+                 options.staticProviderOptions,
+               ),
++              ...(command.recoveryContext !== undefined
++                ? { recoveryContext: command.recoveryContext }
++                : {}),
+             },
+           };
+         case "turn/steer":
+diff --git a/packages/agent-runtime/src/provider-adapter.ts b/packages/agent-runtime/src/provider-adapter.ts
+index 1f4779325305905a20781e13972e0968de29f0fb..d2be7a40fc054b52c396812d6de614a5799808f1 100644
+--- a/packages/agent-runtime/src/provider-adapter.ts
++++ b/packages/agent-runtime/src/provider-adapter.ts
+@@ -105,6 +105,7 @@ export type AdapterCommand =
+       input: PromptInput[];
+       clientRequestId: ClientTurnRequestId;
+       options: ProviderExecutionContext;
++      recoveryContext?: string;
+     }
+   | {
+       type: "turn/steer";
+diff --git a/packages/agent-runtime/src/runtime.ts b/packages/agent-runtime/src/runtime.ts
+index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b5a7aa183 100644
+--- a/packages/agent-runtime/src/runtime.ts
++++ b/packages/agent-runtime/src/runtime.ts
+@@ -2105,6 +2105,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+           }
+ 
+           let resolved: string;
++          let contextLost = false;
+           try {
+             const result = await sendCommand({
+               proc,
+@@ -2124,6 +2125,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+             );
+             updateSessionRestoreCapability(threadId, result.sessionRestorable);
+             resolved = result.providerThreadId;
++            contextLost = result.contextLost === true;
+             emitResolvedProviderEnvironment({
+               droppedContributions: resolvedEnvironment.droppedContributions,
+               entries: resolvedEnvironment.entries,
+@@ -2140,7 +2142,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+             throw resumeError;
+           }
+           markHostedProviderSessionIdle(threadId);
+-          return { providerThreadId: resolved };
++          return contextLost
++            ? { providerThreadId: resolved, contextLost: true }
++            : { providerThreadId: resolved };
+         },
+       });
+     },
+@@ -2154,6 +2158,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+       options: execOpts,
+       contributedEnv,
+       instructions,
++      recoveryContext,
+     }) {
+       return runThreadOperation({
+         threadId,
+@@ -2207,6 +2212,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+               execOpts,
+               instructions,
+             }),
++            ...(recoveryContext !== undefined ? { recoveryContext } : {}),
+           };
+           const cmd = requireProviderRequestPlan({
+             commandType: adapterCommand.type,
+diff --git a/packages/agent-runtime/src/types.ts b/packages/agent-runtime/src/types.ts
+index 2ed99123993cd1c0378e1adc1f2610d5172155da..0b20ca17cfd215727acde144303c5955cfd68bde 100644
+--- a/packages/agent-runtime/src/types.ts
++++ b/packages/agent-runtime/src/types.ts
+@@ -205,6 +205,7 @@ export interface ResumeThreadArgs {
+ 
+ export interface ResumeThreadResult {
+   providerThreadId: string;
++  contextLost?: boolean;
+ }
+ 
+ export interface RunTurnArgs {
+@@ -216,6 +217,7 @@ export interface RunTurnArgs {
+   options: AgentRuntimeExecutionOptions;
+   contributedEnv?: readonly AgentRuntimeContributedEnvEntry[];
+   instructions?: string;
++  recoveryContext?: string;
+ }
+ 
+ export type RunTurnResult = { status: "started" } | { status: "unconfirmed" };
+diff --git a/packages/host-daemon-contract/src/session.ts b/packages/host-daemon-contract/src/session.ts
+index 79e09f1966b1246a5623ee173ccfacc29e9d45c6..57e06777a7ee9190fde1b35afbb8b1a4dec89f44 100644
+--- a/packages/host-daemon-contract/src/session.ts
++++ b/packages/host-daemon-contract/src/session.ts
+@@ -257,6 +257,27 @@ export type HostDaemonProjectAttachmentContentQuery = z.infer<
+   typeof hostDaemonProjectAttachmentContentQuerySchema
+ >;
+ 
++export const hostDaemonThreadRecoveryContextRequestSchema = z.object({
++  sessionId: z.string().min(1),
++  threadId: z.string().min(1),
++  excludeRequestId: z.string().min(1).optional(),
++  previousProviderThreadId: z.string().min(1).optional(),
++  newProviderThreadId: z.string().min(1).optional(),
++});
++export type HostDaemonThreadRecoveryContextRequest = z.infer<
++  typeof hostDaemonThreadRecoveryContextRequestSchema
++>;
++
++export const hostDaemonThreadRecoveryContextResponseSchema = z.object({
++  recoveryContext: z.string().min(1).nullable(),
++  includedTurns: z.number().int().nonnegative(),
++  omittedTurns: z.number().int().nonnegative(),
++  totalTurns: z.number().int().nonnegative(),
++});
++export type HostDaemonThreadRecoveryContextResponse = z.infer<
++  typeof hostDaemonThreadRecoveryContextResponseSchema
++>;
++
+ const hostDaemonEventEnvelopeSchema = z
+   .object({
+     threadId: z.string().min(1),
+@@ -1161,6 +1182,12 @@ export type HostDaemonInternalSchema = {
+       HostDaemonInteractiveWithdrawResponse
+     >;
+   };
++  "/session/recovery-context": {
++    $post: Endpoint<
++      { json: HostDaemonThreadRecoveryContextRequest },
++      HostDaemonThreadRecoveryContextResponse
++    >;
++  };
+ };
+ 
+ function parseProtocolHeader(protocolHeader: string | undefined): string[] {
+diff --git a/packages/provider-bridge-protocol/src/requests.ts b/packages/provider-bridge-protocol/src/requests.ts
+index d80545133f66885d45ace183cd40ddf47b4e07f4..fd8465859648d852a7e37ef3bf3ba0d9f68e879d 100644
+--- a/packages/provider-bridge-protocol/src/requests.ts
++++ b/packages/provider-bridge-protocol/src/requests.ts
+@@ -137,7 +137,12 @@ const turnInputFields = {
+   options: bridgeExecutionOptionsSchema,
+ };
+ 
+-export const turnStartParamsSchema = z.object(turnInputFields).passthrough();
++export const turnStartParamsSchema = z
++  .object({
++    ...turnInputFields,
++    recoveryContext: z.string().min(1).optional(),
++  })
++  .passthrough();
+ 
+ export const turnSteerParamsSchema = z
+   .object({
+@@ -173,5 +178,6 @@ export const threadIdentityResultSchema = z
+   .object({
+     providerThreadId: z.string().min(1),
+     sessionRestorable: z.boolean().optional(),
++    contextLost: z.boolean().optional(),
+   })
+   .passthrough();

@@ -1,0 +1,44 @@
+{
+  "id": "provider-usage-kimi-antigravity",
+  "patchFile": "0002-provider-usage-kimi-antigravity.patch",
+  "patchSha256": "08511e988459259775e5981183efc5f136ed68d54f8d29586435601278c03b10",
+  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "ownedPaths": [
+    "packages/provider-bridge-acp/src/bridge/antigravity-background-watcher.test.ts",
+    "packages/provider-bridge-acp/src/bridge/antigravity-background-watcher.ts",
+    "packages/provider-bridge-acp/src/bridge/antigravity-token-usage.test.ts",
+    "packages/provider-bridge-acp/src/bridge/antigravity-token-usage.ts",
+    "packages/provider-bridge-acp/src/bridge/antigravity-usage.test.ts",
+    "packages/provider-bridge-acp/src/bridge/antigravity-usage.ts",
+    "packages/provider-bridge-acp/src/bridge/bridge.test.ts",
+    "packages/provider-bridge-acp/src/bridge/bridge.ts",
+    "packages/provider-bridge-acp/src/bridge/kimi-code-usage.test.ts",
+    "packages/provider-bridge-acp/src/bridge/kimi-code-usage.ts",
+    "packages/provider-bridge-acp/src/bridge/provider-maintenance.ts",
+    "packages/provider-bridge-acp/src/dialect.test.ts",
+    "packages/provider-bridge-acp/src/dialect.ts",
+    "plugins/provider-acp/README.md",
+    "plugins/provider-acp/skills/acp-provider/SKILL.md",
+    "plugins/provider-acp/src/agents.test.ts",
+    "plugins/provider-acp/src/agents.ts",
+    "plugins/provider-acp/src/known-agents.ts",
+    "plugins/provider-usage/README.md",
+    "plugins/provider-usage/app.stories.tsx",
+    "plugins/provider-usage/app.test.tsx",
+    "plugins/provider-usage/app.tsx",
+    "plugins/provider-usage/server.test.ts",
+    "plugins/provider-usage/server.ts",
+    "plugins/provider-usage/settings.test.tsx",
+    "plugins/provider-usage/usage-schema.ts"
+  ],
+  "buildTargets": [
+    "@bb/provider-bridge-acp",
+    "provider-acp",
+    "provider-usage"
+  ],
+  "testCommands": [
+    "pnpm --filter @bb/provider-bridge-acp exec vitest run src/bridge/antigravity-background-watcher.test.ts src/bridge/antigravity-token-usage.test.ts src/bridge/antigravity-usage.test.ts src/bridge/kimi-code-usage.test.ts src/dialect.test.ts",
+    "pnpm --filter bb-plugin-provider-acp exec vitest run src/agents.test.ts",
+    "pnpm --filter bb-plugin-bb--provider-usage test"
+  ]
+}

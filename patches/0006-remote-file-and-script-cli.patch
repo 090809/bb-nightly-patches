@@ -1,0 +1,2036 @@
+diff --git a/apps/cli/src/__tests__/command-output/file.test.ts b/apps/cli/src/__tests__/command-output/file.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a27820fe4e32564c95adf8254558c1157074aabc
+--- /dev/null
++++ b/apps/cli/src/__tests__/command-output/file.test.ts
+@@ -0,0 +1,467 @@
++import { Buffer } from "node:buffer";
++import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++  collectLogLines,
++  collectLogPayloads,
++  runCommand,
++  setupCommandOutputTestEnvironment,
++  stubServerApi,
++  type CommandRegistrar,
++} from "../helpers/command-output-harness.js";
++import { registerFileCommands } from "../../commands/file.js";
++
++function makeHost(overrides: Record<string, unknown> = {}) {
++  return {
++    id: "host_workstation",
++    name: "workstation",
++    status: "connected",
++    lastSeenAt: 1,
++    createdAt: 1,
++    updatedAt: 1,
++    ...overrides,
++  };
++}
++
++describe("bb file command output", () => {
++  setupCommandOutputTestEnvironment();
++
++  const tempDirs: string[] = [];
++  const register: CommandRegistrar = (program) =>
++    registerFileCommands(program, () => "http://server");
++
++  afterEach(async () => {
++    while (tempDirs.length > 0) {
++      const dir = tempDirs.pop();
++      if (dir !== undefined) {
++        await rm(dir, { force: true, recursive: true });
++      }
++    }
++  });
++
++  async function makeTempDir(): Promise<string> {
++    const dir = await mkdtemp(path.join(os.tmpdir(), "bb-cli-file-test-"));
++    tempDirs.push(dir);
++    return dir;
++  }
++
++  it("resolves --machine by name for read and --host as alias", async () => {
++    const hosts = vi.fn(async () => [makeHost()]);
++    const read = vi.fn(async () => ({
++      content: "hello",
++      contentEncoding: "utf8",
++      path: "C:\\work\\a.txt",
++      sha256: "abc",
++      sizeBytes: 5,
++    }));
++    const stdoutWrite = vi
++      .spyOn(process.stdout, "write")
++      .mockImplementation(() => true);
++    stubServerApi({
++      "v1.files.read.$post": read,
++      "v1.hosts.$get": hosts,
++    });
++
++    await runCommand(
++      ["file", "read", "--machine", "workstation", "C:\\work\\a.txt"],
++      register,
++    );
++    expect(read).toHaveBeenCalledWith({
++      json: {
++        hostId: "host_workstation",
++        path: "C:\\work\\a.txt",
++        ref: undefined,
++        rootPath: undefined,
++      },
++    });
++    expect(stdoutWrite).toHaveBeenCalledWith("hello");
++
++    await runCommand(
++      ["file", "read", "--host", "workstation", "C:\\work\\a.txt"],
++      register,
++    );
++    expect(read).toHaveBeenLastCalledWith({
++      json: {
++        hostId: "host_workstation",
++        path: "C:\\work\\a.txt",
++        ref: undefined,
++        rootPath: undefined,
++      },
++    });
++  });
++
++  it("decodes binary files to a local path when --output is provided", async () => {
++    const dir = await makeTempDir();
++    const outPath = path.join(dir, "out.bin");
++    const rawBytes = Buffer.from([0x00, 0xff, 0x10, 0x89, 0x50, 0x4e, 0x47]);
++    const hosts = vi.fn(async () => [makeHost()]);
++    const read = vi.fn(async () => ({
++      content: rawBytes.toString("base64"),
++      contentEncoding: "base64",
++      path: "C:\\work\\out.bin",
++      sha256: "deadbeef",
++      sizeBytes: rawBytes.length,
++    }));
++    stubServerApi({
++      "v1.files.read.$post": read,
++      "v1.hosts.$get": hosts,
++    });
++
++    await runCommand(
++      [
++        "file",
++        "read",
++        "--machine",
++        "workstation",
++        "--output",
++        outPath,
++        "--json",
++        "C:\\work\\out.bin",
++      ],
++      register,
++    );
++
++    expect(await readFile(outPath)).toEqual(rawBytes);
++    expect(JSON.parse(collectLogPayloads(vi.mocked(console.log))[0])).toEqual({
++      contentEncoding: "base64",
++      output: outPath,
++      path: "C:\\work\\out.bin",
++      sha256: "deadbeef",
++      sizeBytes: rawBytes.length,
++    });
++  });
++
++  it("uploads UTF-8 and binary local files with write --from", async () => {
++    const dir = await makeTempDir();
++    const textPath = path.join(dir, "hello.txt");
++    const binPath = path.join(dir, "blob.dll");
++    const binBytes = Buffer.from([0x4d, 0x5a, 0xff, 0xfe, 0x00, 0x80]);
++    await writeFile(textPath, "line1\nline2\n", "utf8");
++    await writeFile(binPath, binBytes);
++
++    const hosts = vi.fn(async () => [makeHost()]);
++    const write = vi.fn(async () => ({
++      outcome: "written",
++      path: "C:\\work\\target",
++      sha256: "1234",
++      sizeBytes: 12,
++    }));
++    stubServerApi({
++      "v1.files.write.$post": write,
++      "v1.hosts.$get": hosts,
++    });
++
++    await runCommand(
++      [
++        "file",
++        "write",
++        "--machine",
++        "workstation",
++        "--from",
++        textPath,
++        "--create-parents",
++        "C:\\work\\hello.txt",
++      ],
++      register,
++    );
++    expect(write).toHaveBeenNthCalledWith(1, {
++      json: {
++        content: "line1\nline2\n",
++        contentEncoding: "utf8",
++        createParents: true,
++        hostId: "host_workstation",
++        path: "C:\\work\\hello.txt",
++      },
++    });
++
++    await runCommand(
++      [
++        "file",
++        "write",
++        "--machine",
++        "workstation",
++        "--from",
++        binPath,
++        "C:\\work\\blob.dll",
++      ],
++      register,
++    );
++    expect(write).toHaveBeenNthCalledWith(2, {
++      json: {
++        content: binBytes.toString("base64"),
++        contentEncoding: "base64",
++        hostId: "host_workstation",
++        path: "C:\\work\\blob.dll",
++      },
++    });
++  });
++
++  it("rejects write when zero or multiple content sources are passed", async () => {
++    await expect(
++      runCommand(["file", "write", "C:\\work\\a.txt"], register),
++    ).rejects.toThrow("process.exit:1");
++    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
++      "Provide exactly one of --content, --stdin, or --from.",
++    );
++
++    vi.mocked(console.error).mockClear();
++    await expect(
++      runCommand(
++        ["file", "write", "--content", "x", "--stdin", "C:\\work\\a.txt"],
++        register,
++      ),
++    ).rejects.toThrow("process.exit:1");
++    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
++      "Provide exactly one of --content, --stdin, or --from.",
++    );
++  });
++
++  it("edits a remote UTF-8 file atomically using expectedSha256 and literal replacement", async () => {
++    const hosts = vi.fn(async () => [makeHost()]);
++    const read = vi.fn(async () => ({
++      content: "alpha = old\nbeta = keep\n",
++      contentEncoding: "utf8",
++      path: "C:\\work\\edup.ini",
++      sha256: "sha-before",
++      sizeBytes: 24,
++    }));
++    const write = vi.fn(async () => ({
++      outcome: "written",
++      path: "C:\\work\\edup.ini",
++      sha256: "sha-after",
++      sizeBytes: 27,
++    }));
++    stubServerApi({
++      "v1.files.read.$post": read,
++      "v1.files.write.$post": write,
++      "v1.hosts.$get": hosts,
++    });
++
++    await runCommand(
++      [
++        "file",
++        "edit",
++        "--machine",
++        "workstation",
++        "--find",
++        "alpha = old",
++        "--replace",
++        "alpha = $&100%",
++        "--json",
++        "C:\\work\\edup.ini",
++      ],
++      register,
++    );
++
++    expect(write).toHaveBeenCalledWith({
++      json: {
++        content: "alpha = $&100%\nbeta = keep\n",
++        contentEncoding: "utf8",
++        expectedSha256: "sha-before",
++        hostId: "host_workstation",
++        path: "C:\\work\\edup.ini",
++      },
++    });
++    expect(JSON.parse(collectLogPayloads(vi.mocked(console.log))[0])).toEqual({
++      outcome: "written",
++      path: "C:\\work\\edup.ini",
++      replacements: 1,
++      sha256: "sha-after",
++      sizeBytes: 27,
++    });
++  });
++
++  it("requires --all for multiple matches and fails cleanly on missing match or write conflict", async () => {
++    const hosts = vi.fn(async () => [makeHost()]);
++    const read = vi.fn(async () => ({
++      content: "dup\ndup\n",
++      contentEncoding: "utf8",
++      path: "C:\\work\\a.txt",
++      sha256: "sha-1",
++      sizeBytes: 8,
++    }));
++    const write = vi.fn(async () => ({
++      outcome: "conflict",
++      path: "C:\\work\\a.txt",
++      sha256: "sha-2",
++      sizeBytes: 8,
++    }));
++    stubServerApi({
++      "v1.files.read.$post": read,
++      "v1.files.write.$post": write,
++      "v1.hosts.$get": hosts,
++    });
++
++    await expect(
++      runCommand(
++        [
++          "file",
++          "edit",
++          "--machine",
++          "workstation",
++          "--find",
++          "dup",
++          "--replace",
++          "ok",
++          "C:\\work\\a.txt",
++        ],
++        register,
++      ),
++    ).rejects.toThrow("process.exit:1");
++    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
++      "matched 2 times",
++    );
++
++    vi.mocked(console.error).mockClear();
++    await expect(
++      runCommand(
++        [
++          "file",
++          "edit",
++          "--machine",
++          "workstation",
++          "--find",
++          "dup",
++          "--replace",
++          "ok",
++          "--all",
++          "C:\\work\\a.txt",
++        ],
++        register,
++      ),
++    ).rejects.toThrow("process.exit:1");
++    expect(write).toHaveBeenCalledWith({
++      json: {
++        content: "ok\nok\n",
++        contentEncoding: "utf8",
++        expectedSha256: "sha-1",
++        hostId: "host_workstation",
++        path: "C:\\work\\a.txt",
++      },
++    });
++    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
++      "Write conflict",
++    );
++  });
++
++  it("supports --find-file and --replace-file for multiline edits", async () => {
++    const dir = await makeTempDir();
++    const findPath = path.join(dir, "find.txt");
++    const replacePath = path.join(dir, "replace.txt");
++    await writeFile(findPath, "lineA\nlineB", "utf8");
++    await writeFile(replacePath, "lineA\nlineC", "utf8");
++
++    const hosts = vi.fn(async () => [makeHost()]);
++    const read = vi.fn(async () => ({
++      content: "top\nlineA\nlineB\nbottom\n",
++      contentEncoding: "utf8",
++      path: "C:\\work\\src.cpp",
++      sha256: "sha-src",
++      sizeBytes: 23,
++    }));
++    const write = vi.fn(async () => ({
++      outcome: "written",
++      path: "C:\\work\\src.cpp",
++      sha256: "sha-src-2",
++      sizeBytes: 23,
++    }));
++    stubServerApi({
++      "v1.files.read.$post": read,
++      "v1.files.write.$post": write,
++      "v1.hosts.$get": hosts,
++    });
++
++    await runCommand(
++      [
++        "file",
++        "edit",
++        "--machine",
++        "workstation",
++        "--find-file",
++        findPath,
++        "--replace-file",
++        replacePath,
++        "C:\\work\\src.cpp",
++      ],
++      register,
++    );
++
++    expect(write).toHaveBeenCalledWith({
++      json: {
++        content: "top\nlineA\nlineC\nbottom\n",
++        contentEncoding: "utf8",
++        expectedSha256: "sha-src",
++        hostId: "host_workstation",
++        path: "C:\\work\\src.cpp",
++      },
++    });
++  });
++
++  it("resolves --machine for list, paths, mkdir, move, and remove", async () => {
++    const hosts = vi.fn(async () => [makeHost()]);
++    const list = vi.fn(async () => ({ files: [{ path: "a.txt" }] }));
++    const paths = vi.fn(async () => ({
++      paths: [{ kind: "file", path: "a.txt" }],
++    }));
++    const mkdir = vi.fn(async () => ({ path: "C:\\work\\sub" }));
++    const move = vi.fn(async () => ({
++      destinationPath: "C:\\work\\b.txt",
++      sourcePath: "C:\\work\\a.txt",
++    }));
++    const remove = vi.fn(async () => ({ path: "C:\\work\\b.txt" }));
++    stubServerApi({
++      "v1.files.list.$post": list,
++      "v1.files.mkdir.$post": mkdir,
++      "v1.files.move.$post": move,
++      "v1.files.paths.$post": paths,
++      "v1.files.remove.$post": remove,
++      "v1.hosts.$get": hosts,
++    });
++
++    await runCommand(
++      ["file", "list", "--machine", "workstation", "C:\\work"],
++      register,
++    );
++    await runCommand(
++      ["file", "paths", "--machine", "workstation", "C:\\work"],
++      register,
++    );
++    await runCommand(
++      ["file", "mkdir", "--machine", "workstation", "C:\\work\\sub"],
++      register,
++    );
++    await runCommand(
++      [
++        "file",
++        "move",
++        "--machine",
++        "workstation",
++        "C:\\work\\a.txt",
++        "C:\\work\\b.txt",
++      ],
++      register,
++    );
++    await runCommand(
++      ["file", "remove", "--machine", "workstation", "--yes", "C:\\work\\b.txt"],
++      register,
++    );
++
++    expect(list).toHaveBeenCalledWith({
++      json: expect.objectContaining({ hostId: "host_workstation" }),
++    });
++    expect(paths).toHaveBeenCalledWith({
++      json: expect.objectContaining({ hostId: "host_workstation" }),
++    });
++    expect(mkdir).toHaveBeenCalledWith({
++      json: expect.objectContaining({ hostId: "host_workstation" }),
++    });
++    expect(move).toHaveBeenCalledWith({
++      json: expect.objectContaining({ hostId: "host_workstation" }),
++    });
++    expect(remove).toHaveBeenCalledWith({
++      json: expect.objectContaining({ hostId: "host_workstation" }),
++    });
++  });
++});
+diff --git a/apps/cli/src/__tests__/command-output/terminal-script.test.ts b/apps/cli/src/__tests__/command-output/terminal-script.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ac4a4e85490a65be246afc8b62086bd6cb80109
+--- /dev/null
++++ b/apps/cli/src/__tests__/command-output/terminal-script.test.ts
+@@ -0,0 +1,368 @@
++import { Buffer } from "node:buffer";
++import { mkdtemp, rm, writeFile } from "node:fs/promises";
++import os from "node:os";
++import path from "node:path";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import {
++  collectLogLines,
++  runCommand,
++  setupCommandOutputTestEnvironment,
++  stubServerApi,
++  type CommandRegistrar,
++} from "../helpers/command-output-harness.js";
++import { registerTerminalCommands } from "../../commands/terminal.js";
++import {
++  buildScriptArgv,
++  isWindowsHostPath,
++  parseScriptInterpreter,
++  prepareScriptContent,
++  resolveInterpreterAndExtension,
++} from "../../commands/terminal-script.js";
++
++function makeWindowsHost(overrides: Record<string, unknown> = {}) {
++  return {
++    id: "host_win",
++    name: "workstation",
++    status: "connected",
++    threadStorageRootPath:
++      "C:\\Users\\tester\\.bb-machines\\example.getbb.app\\thread-storage",
++    lastSeenAt: 1,
++    createdAt: 1,
++    updatedAt: 1,
++    ...overrides,
++  };
++}
++
++function makeTerminalSession(overrides: Record<string, unknown> = {}) {
++  return {
++    id: "term_script1234",
++    threadId: null,
++    environmentId: null,
++    hostId: "host_win",
++    title: "script: check.py (python)",
++    initialCwd: "C:\\repo",
++    cols: 200,
++    rows: 50,
++    status: "running",
++    exitCode: null,
++    closeReason: null,
++    createdAt: 1,
++    updatedAt: 1,
++    lastUserInputAt: null,
++    ...overrides,
++  };
++}
++
++describe("terminal script helpers", () => {
++  it("detects Windows host paths accurately", () => {
++    expect(isWindowsHostPath("C:\\Users\\tester\\.bb-machines")).toBe(true);
++    expect(isWindowsHostPath("\\\\server\\share\\dir")).toBe(true);
++    expect(isWindowsHostPath("/Users/tester/.bb/thread-storage")).toBe(false);
++  });
++
++  it("infers interpreter and extension from filename, shebang, or host OS", () => {
++    expect(
++      resolveInterpreterAndExtension({
++        content: "print(1)\n",
++        interpreter: "auto",
++        isWindows: true,
++        scriptPath: "/tmp/analyze.py",
++      }),
++    ).toEqual({ extension: ".py", interpreter: "python" });
++
++    expect(
++      resolveInterpreterAndExtension({
++        content: "#!/usr/bin/env node\nconsole.log(1);\n",
++        interpreter: "auto",
++        isWindows: true,
++        scriptPath: "-",
++      }),
++    ).toEqual({ extension: ".js", interpreter: "node" });
++
++    expect(
++      resolveInterpreterAndExtension({
++        content: "Write-Output 'ok'\n",
++        interpreter: "auto",
++        isWindows: true,
++        scriptPath: "-",
++      }),
++    ).toEqual({ extension: ".ps1", interpreter: "powershell" });
++
++    expect(
++      resolveInterpreterAndExtension({
++        content: "echo ok\n",
++        interpreter: "auto",
++        isWindows: false,
++        scriptPath: "-",
++      }),
++    ).toEqual({ extension: ".sh", interpreter: "sh" });
++
++    expect(
++      resolveInterpreterAndExtension({
++        content: "export default 1;\n",
++        interpreter: "node",
++        isWindows: true,
++        scriptPath: "/tmp/check.mjs",
++      }),
++    ).toEqual({ extension: ".mjs", interpreter: "node" });
++  });
++
++  it("prepares Windows cmd CRLF and PowerShell UTF-8 BOM", () => {
++    expect(
++      prepareScriptContent({
++        content: "@echo off\necho hi\n",
++        interpreter: "cmd",
++        isWindows: true,
++      }),
++    ).toBe("@echo off\r\necho hi\r\n");
++
++    expect(
++      prepareScriptContent({
++        content: "Write-Output 'Привет'\n",
++        interpreter: "powershell",
++        isWindows: true,
++      }),
++    ).toBe("\uFEFFWrite-Output 'Привет'\n");
++  });
++
++  it("builds clean interpreter argv for Windows and POSIX", () => {
++    expect(
++      buildScriptArgv({
++        interpreter: "python",
++        isWindows: true,
++        remoteScriptPath: "C:\\tmp\\run_1.py",
++        scriptArgs: ["--flag", "value"],
++      }),
++    ).toEqual(["python", "C:\\tmp\\run_1.py", "--flag", "value"]);
++
++    expect(
++      buildScriptArgv({
++        interpreter: "python",
++        isWindows: false,
++        remoteScriptPath: "/tmp/run_1.py",
++        scriptArgs: [],
++      }),
++    ).toEqual(["python3", "/tmp/run_1.py"]);
++
++    expect(
++      buildScriptArgv({
++        interpreter: "powershell",
++        isWindows: true,
++        remoteScriptPath: "C:\\tmp\\run_1.ps1",
++        scriptArgs: ["-Name", "test"],
++      }),
++    ).toEqual([
++      "powershell",
++      "-NoProfile",
++      "-ExecutionPolicy",
++      "Bypass",
++      "-File",
++      "C:\\tmp\\run_1.ps1",
++      "-Name",
++      "test",
++    ]);
++
++    expect(() => parseScriptInterpreter("ruby")).toThrow(
++      "Unsupported --interpreter",
++    );
++  });
++});
++
++describe("bb terminal run --script", () => {
++  setupCommandOutputTestEnvironment();
++
++  const tempDirs: string[] = [];
++  const register: CommandRegistrar = (program) =>
++    registerTerminalCommands(program, () => "http://server");
++
++  afterEach(async () => {
++    while (tempDirs.length > 0) {
++      const dir = tempDirs.pop();
++      if (dir !== undefined) {
++        await rm(dir, { force: true, recursive: true });
++      }
++    }
++  });
++
++  async function writeTempScript(name: string, content: string): Promise<string> {
++    const dir = await mkdtemp(path.join(os.tmpdir(), "bb-cli-script-test-"));
++    tempDirs.push(dir);
++    const filePath = path.join(dir, name);
++    await writeFile(filePath, content, "utf8");
++    return filePath;
++  }
++
++  it("stages a script on a Windows machine, runs it with positional args, and cleans up on exit", async () => {
++    const scriptPath = await writeTempScript(
++      "check.py",
++      'import sys\nprint("args:", sys.argv[1:])\n',
++    );
++    const host = makeWindowsHost();
++    const hostsList = vi.fn(async () => [host]);
++    const hostGet = vi.fn(async () => host);
++    const fileWrite = vi.fn(
++      async (_req: { json: { content: string; path: string } }) => ({
++        outcome: "written",
++        path: "staged",
++        sha256: "abc",
++        sizeBytes: 38,
++      }),
++    );
++    const fileRemove = vi.fn(async () => ({ path: "staged" }));
++    const createTerminal = vi.fn(async () => makeTerminalSession());
++    const exitedSession = makeTerminalSession({
++      closeReason: "process-exit",
++      exitCode: 0,
++      status: "exited",
++    });
++    const getTerminal = vi.fn(async () => exitedSession);
++    const outputTerminal = vi.fn(async () => ({
++      chunks: [
++        {
++          dataBase64: Buffer.from("args: ['--fast']\n", "utf8").toString(
++            "base64",
++          ),
++          seq: 1,
++        },
++      ],
++      closeReason: "process-exit",
++      exitCode: 0,
++      nextSeq: 2,
++      status: "exited",
++      terminal: exitedSession,
++      truncated: false,
++    }));
++    const stdoutWrite = vi
++      .spyOn(process.stdout, "write")
++      .mockImplementation(() => true);
++
++    stubServerApi({
++      "v1.files.remove.$post": fileRemove,
++      "v1.files.write.$post": fileWrite,
++      "v1.hosts.$get": hostsList,
++      "v1.hosts.:id.$get": hostGet,
++      "v1.terminals.$post": createTerminal,
++      "v1.terminals.:terminalId.$get": getTerminal,
++      "v1.terminals.:terminalId.output.$get": outputTerminal,
++    });
++
++    await runCommand(
++      [
++        "terminal",
++        "run",
++        "--machine",
++        "workstation",
++        "--cwd",
++        "C:\\repo",
++        "--script",
++        scriptPath,
++        "--",
++        "--fast",
++      ],
++      register,
++    );
++
++    expect(fileWrite).toHaveBeenCalledOnce();
++    const stagedPath = fileWrite.mock.calls[0]?.[0].json.path ?? "";
++    expect(stagedPath).toMatch(
++      /^C:\\Users\\tester\\\.bb-machines\\example\.getbb\.app\\thread-storage\\_cli-scripts\\run_[0-9a-f]{12}\.py$/,
++    );
++    expect(createTerminal).toHaveBeenCalledWith({
++      json: expect.objectContaining({
++        start: {
++          argv: ["python", stagedPath, "--fast"],
++          mode: "argv",
++        },
++        target: { cwd: "C:\\repo", hostId: "host_win", kind: "host_path" },
++        title: "script: check.py (python)",
++      }),
++    });
++    expect(stdoutWrite).toHaveBeenCalledWith("args: ['--fast']\n");
++    expect(fileRemove).toHaveBeenCalledWith({
++      json: { hostId: "host_win", path: stagedPath },
++    });
++  });
++
++  it("keeps the staged script when --contains returns while the terminal is still running", async () => {
++    const scriptPath = await writeTempScript("serve.ps1", "Write-Output 'READY'\n");
++    const host = makeWindowsHost();
++    const fileWrite = vi.fn(
++      async (_req: { json: { content: string; path: string } }) => ({
++        outcome: "written",
++        path: "staged",
++        sha256: "abc",
++        sizeBytes: 24,
++      }),
++    );
++    const fileRemove = vi.fn(async () => ({ path: "staged" }));
++    const runningSession = makeTerminalSession({ status: "running" });
++    const createTerminal = vi.fn(async () => runningSession);
++    const getTerminal = vi.fn(async () => runningSession);
++    const outputTerminal = vi.fn(async () => ({
++      chunks: [
++        {
++          dataBase64: Buffer.from("READY\n", "utf8").toString("base64"),
++          seq: 1,
++        },
++      ],
++      closeReason: null,
++      exitCode: null,
++      nextSeq: 2,
++      status: "running",
++      terminal: runningSession,
++      truncated: false,
++    }));
++    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
++
++    stubServerApi({
++      "v1.files.remove.$post": fileRemove,
++      "v1.files.write.$post": fileWrite,
++      "v1.hosts.$get": vi.fn(async () => [host]),
++      "v1.hosts.:id.$get": vi.fn(async () => host),
++      "v1.terminals.$post": createTerminal,
++      "v1.terminals.:terminalId.$get": getTerminal,
++      "v1.terminals.:terminalId.output.$get": outputTerminal,
++    });
++
++    await runCommand(
++      [
++        "terminal",
++        "run",
++        "--machine",
++        "workstation",
++        "--script",
++        scriptPath,
++        "--contains",
++        "READY",
++      ],
++      register,
++    );
++
++    expect(fileWrite.mock.calls[0]?.[0].json.content).toBe(
++      "\uFEFFWrite-Output 'READY'\n",
++    );
++    expect(fileRemove).not.toHaveBeenCalled();
++  });
++
++  it("rejects --interpreter without --script", async () => {
++    await expect(
++      runCommand(
++        [
++          "terminal",
++          "run",
++          "--machine",
++          "workstation",
++          "--interpreter",
++          "python",
++          "--",
++          "echo",
++          "hi",
++        ],
++        register,
++      ),
++    ).rejects.toThrow("process.exit:1");
++    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
++      "--interpreter requires --script",
++    );
++  });
++});
+diff --git a/apps/cli/src/__tests__/failing-server-guard.test.ts b/apps/cli/src/__tests__/failing-server-guard.test.ts
+index 70857bdba4dd7b207431d04532aef88ba6758291..291bfebc155d38fccea1701feb576293c3424a56 100644
+--- a/apps/cli/src/__tests__/failing-server-guard.test.ts
++++ b/apps/cli/src/__tests__/failing-server-guard.test.ts
+@@ -100,6 +100,15 @@ const ARGUMENTS_BY_COMMAND: Record<string, readonly string[]> = {
+   "plugin publish": ["x", "--check", "--offline"],
+   "terminal close": [IDS.terminal, "--if-clean"],
+   "file write": ["/tmp/x", "--host", IDS.host, "--content", "x"],
++  "file edit": [
++    "/tmp/x",
++    "--host",
++    IDS.host,
++    "--find",
++    "a",
++    "--replace",
++    "b",
++  ],
+   "project create": ["--name", "x", "--root", "/tmp/x", "--host", IDS.host],
+   "project discover": ["--host", IDS.host],
+   "project source add": [IDS.project, "--path", "/tmp/x", "--host", IDS.host],
+diff --git a/apps/cli/src/commands/file.ts b/apps/cli/src/commands/file.ts
+index 080831199c7d0174f54344e97e288042e27662e1..52aefa6284b789499655d4769c1b6100ba209269 100644
+--- a/apps/cli/src/commands/file.ts
++++ b/apps/cli/src/commands/file.ts
+@@ -1,15 +1,23 @@
+-import { outputJson } from "../command-result.js";
++import { Buffer, isUtf8 } from "node:buffer";
++import { readFile, writeFile } from "node:fs/promises";
+ import { Command } from "commander";
+-import { action } from "../action.js";
++import { action, CliExitError } from "../action.js";
+ import { createCliBbSdk } from "../client.js";
++import { outputJson } from "../command-result.js";
+ import { confirmDestructiveAction } from "./helpers.js";
++import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
+ 
+ interface FileTargetOptions {
+   host?: string;
+   json?: boolean;
++  machine?: string;
+   root?: string;
+ }
+ 
++interface FileReadOptions extends FileTargetOptions {
++  output?: string;
++}
++
+ interface FileListOptions extends FileTargetOptions {
+   directories?: boolean;
+   exclude?: string[];
+@@ -33,20 +41,31 @@ interface FileWriteOptions extends FileTargetOptions {
+   content?: string;
+   createParents?: boolean;
+   expectedSha256?: string;
++  from?: string;
+   stdin?: boolean;
+ }
+ 
++interface FileEditOptions extends FileTargetOptions {
++  all?: boolean;
++  find?: string;
++  findFile?: string;
++  replace?: string;
++  replaceFile?: string;
++}
++
+ interface FileRemoveOptions extends FileTargetOptions {
+   recursive?: boolean;
+   yes?: boolean;
+ }
+ 
+-async function readStdin(): Promise<string> {
++export async function readStdinBuffer(
++  stdin: NodeJS.ReadableStream = process.stdin,
++): Promise<Buffer> {
+   const chunks: Buffer[] = [];
+-  for await (const chunk of process.stdin) {
++  for await (const chunk of stdin) {
+     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+   }
+-  return Buffer.concat(chunks).toString("utf8");
++  return Buffer.concat(chunks);
+ }
+ 
+ function parseLimit(value: string | undefined): number | undefined {
+@@ -58,13 +77,78 @@ function parseLimit(value: string | undefined): number | undefined {
+   return parsed;
+ }
+ 
+-function commonTarget(opts: FileTargetOptions) {
++function addMachineTargetOptions(command: Command): Command {
++  return command
++    .option(
++      "--machine <id-or-name>",
++      "Execution machine ID or unambiguous name",
++    )
++    .option("--host <id-or-name>", "Alias for --machine");
++}
++
++async function resolveFileTarget(
++  opts: FileTargetOptions,
++  serverUrl: string,
++): Promise<{ hostId?: string; rootPath?: string }> {
++  const machineTarget = resolveMachineTargetOption({
++    host: opts.host,
++    machine: opts.machine,
++  });
++  const hostId =
++    machineTarget !== undefined
++      ? await resolveMachineHostId({ serverUrl, target: machineTarget })
++      : undefined;
+   return {
+-    ...(opts.host ? { hostId: opts.host } : {}),
++    ...(hostId ? { hostId } : {}),
+     ...(opts.root ? { rootPath: opts.root } : {}),
+   };
+ }
+ 
++async function resolveWritePayload(
++  opts: FileWriteOptions,
++): Promise<{ content: string; contentEncoding: "utf8" | "base64" }> {
++  const sourceCount = [
++    opts.content !== undefined,
++    opts.stdin === true,
++    opts.from !== undefined,
++  ].filter(Boolean).length;
++  if (sourceCount !== 1) {
++    throw new Error("Provide exactly one of --content, --stdin, or --from.");
++  }
++  if (opts.from !== undefined) {
++    const raw = await readFile(opts.from);
++    if (isUtf8(raw)) {
++      return { content: raw.toString("utf8"), contentEncoding: "utf8" };
++    }
++    return { content: raw.toString("base64"), contentEncoding: "base64" };
++  }
++  if (opts.stdin) {
++    const raw = await readStdinBuffer();
++    return { content: raw.toString("utf8"), contentEncoding: "utf8" };
++  }
++  return { content: opts.content ?? "", contentEncoding: "utf8" };
++}
++
++async function readTextOption(args: {
++  fileFlag: string;
++  filePath?: string;
++  inlineFlag: string;
++  inlineValue?: string;
++}): Promise<string> {
++  if ((args.inlineValue === undefined) === (args.filePath === undefined)) {
++    throw new Error(
++      `Provide exactly one of ${args.inlineFlag} or ${args.fileFlag}.`,
++    );
++  }
++  if (args.filePath === "-") {
++    return (await readStdinBuffer()).toString("utf8");
++  }
++  if (args.filePath !== undefined) {
++    return readFile(args.filePath, "utf8");
++  }
++  return args.inlineValue ?? "";
++}
++
+ export function registerFileCommands(
+   program: Command,
+   getUrl: () => string,
+@@ -73,189 +157,327 @@ export function registerFileCommands(
+     .command("file")
+     .description("Read and manage files on BB machines");
+ 
+-  file
+-    .command("read <path>")
+-    .description("Read a file")
+-    .option("--host <id>", "Machine ID")
+-    .option("--root <path>", "Confining root path")
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(async (path: string, opts: FileTargetOptions) => {
+-        const result = await createCliBbSdk(getUrl()).files.read({
+-          path,
+-          ...commonTarget(opts),
+-        });
+-        if (outputJson(opts, result)) return;
+-        if (result.contentEncoding === "utf8")
+-          process.stdout.write(result.content);
+-        else process.stdout.write(`${result.content}\n`);
+-      }),
+-    );
+-
+-  file
+-    .command("write <path>")
+-    .description("Write a UTF-8 file")
+-    .option("--content <text>", "File content")
+-    .option("--stdin", "Read file content from stdin")
+-    .option("--host <id>", "Machine ID")
+-    .option("--root <path>", "Confining root path")
+-    .option("--create-parents", "Create missing parent directories")
+-    .option(
+-      "--expected-sha256 <hash>",
+-      "Only write when the current hash matches",
+-    )
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(async (path: string, opts: FileWriteOptions) => {
+-        if ((opts.content === undefined) === (opts.stdin !== true)) {
+-          throw new Error("Provide exactly one of --content or --stdin.");
++  addMachineTargetOptions(
++    file
++      .command("read <path>")
++      .description("Read a file")
++      .option(
++        "--output <local-path>",
++        "Write decoded file contents to a local file instead of stdout",
++      )
++      .option("--root <path>", "Confining root path")
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(async (filePath: string, opts: FileReadOptions) => {
++      const target = await resolveFileTarget(opts, getUrl());
++      const result = await createCliBbSdk(getUrl()).files.read({
++        path: filePath,
++        ...target,
++      });
++      if (opts.output !== undefined) {
++        const bytes =
++          result.contentEncoding === "base64"
++            ? Buffer.from(result.content, "base64")
++            : Buffer.from(result.content, "utf8");
++        await writeFile(opts.output, bytes);
++        if (
++          outputJson(opts, {
++            contentEncoding: result.contentEncoding,
++            output: opts.output,
++            path: result.path,
++            sha256: result.sha256,
++            sizeBytes: result.sizeBytes,
++          })
++        ) {
++          return;
+         }
+-        const content = opts.stdin ? await readStdin() : (opts.content ?? "");
+-        const result = await createCliBbSdk(getUrl()).files.write({
+-          path,
+-          content,
+-          ...commonTarget(opts),
+-          ...(opts.createParents ? { createParents: true } : {}),
+-          ...(opts.expectedSha256
+-            ? { expectedSha256: opts.expectedSha256 }
+-            : {}),
+-        });
+-        if (outputJson(opts, result)) return;
+-        console.log(
+-          result.outcome === "written"
+-            ? `Wrote ${path}`
+-            : `Write conflict for ${path}`,
+-        );
+-      }),
+-    );
++        console.log(`Wrote ${opts.output}`);
++        return;
++      }
++      if (outputJson(opts, result)) return;
++      if (result.contentEncoding === "utf8") {
++        process.stdout.write(result.content);
++      } else {
++        process.stdout.write(`${result.content}\n`);
++      }
++    }),
++  );
+ 
+-  file
+-    .command("list <path>")
+-    .description("Recursively list files")
+-    .option("--query <query>", "Fuzzy path query")
+-    .option("--limit <count>", "Maximum entries")
+-    .option("--no-hidden", "Skip dot-prefixed files and directories")
+-    .option(
+-      "--exclude <names...>",
+-      "Entry names or root-relative paths (using /) to skip instead of the default set",
+-    )
+-    .option("--host <id>", "Machine ID")
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(async (path: string, opts: FileListOptions) => {
+-        const result = await createCliBbSdk(getUrl()).files.list({
+-          path,
+-          ...listFilterArgs(opts),
+-          ...(opts.host ? { hostId: opts.host } : {}),
+-          ...(opts.query ? { query: opts.query } : {}),
+-          ...(parseLimit(opts.limit) ? { limit: parseLimit(opts.limit) } : {}),
+-        });
+-        if (outputJson(opts, result)) return;
+-        for (const entry of result.files) console.log(entry.path);
+-      }),
+-    );
++  addMachineTargetOptions(
++    file
++      .command("write <path>")
++      .description("Write a file from inline text, stdin, or a local file")
++      .option("--content <text>", "File content")
++      .option("--stdin", "Read UTF-8 file content from stdin")
++      .option(
++        "--from <local-path>",
++        "Read file content from a local file (UTF-8 or binary)",
++      )
++      .option("--root <path>", "Confining root path")
++      .option("--create-parents", "Create missing parent directories")
++      .option(
++        "--expected-sha256 <hash>",
++        "Only write when the current hash matches",
++      )
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(async (filePath: string, opts: FileWriteOptions) => {
++      const payload = await resolveWritePayload(opts);
++      const target = await resolveFileTarget(opts, getUrl());
++      const result = await createCliBbSdk(getUrl()).files.write({
++        path: filePath,
++        content: payload.content,
++        contentEncoding: payload.contentEncoding,
++        ...target,
++        ...(opts.createParents ? { createParents: true } : {}),
++        ...(opts.expectedSha256
++          ? { expectedSha256: opts.expectedSha256 }
++          : {}),
++      });
++      if (outputJson(opts, result)) return;
++      console.log(
++        result.outcome === "written"
++          ? `Wrote ${filePath}`
++          : `Write conflict for ${filePath}`,
++      );
++    }),
++  );
+ 
+-  file
+-    .command("paths <path>")
+-    .description("List matching files and directories")
+-    .option("--query <query>", "Fuzzy path query")
+-    .option("--limit <count>", "Maximum entries")
+-    .option("--files", "Include files")
+-    .option("--directories", "Include directories")
+-    .option("--no-hidden", "Skip dot-prefixed files and directories")
+-    .option(
+-      "--exclude <names...>",
+-      "Entry names or root-relative paths (using /) to skip instead of the default set",
+-    )
+-    .option("--host <id>", "Machine ID")
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(async (path: string, opts: FileListOptions) => {
+-        const includeFiles = opts.files || !opts.directories;
+-        const includeDirectories = opts.directories || !opts.files;
+-        const limit = parseLimit(opts.limit);
+-        const result = await createCliBbSdk(getUrl()).files.listPaths({
+-          path,
+-          includeFiles,
+-          includeDirectories,
+-          ...listFilterArgs(opts),
+-          ...(opts.host ? { hostId: opts.host } : {}),
+-          ...(opts.query ? { query: opts.query } : {}),
+-          ...(limit ? { limit } : {}),
+-        });
+-        if (outputJson(opts, result)) return;
+-        for (const entry of result.paths)
+-          console.log(`${entry.kind}\t${entry.path}`);
+-      }),
+-    );
++  addMachineTargetOptions(
++    file
++      .command("edit <path>")
++      .description(
++        "Replace exact text in a UTF-8 file with atomic hash verification",
++      )
++      .option("--find <text>", "Exact substring to replace")
++      .option(
++        "--find-file <local-path>",
++        "Read exact substring to replace from a local file (- for stdin)",
++      )
++      .option("--replace <text>", "Replacement text")
++      .option(
++        "--replace-file <local-path>",
++        "Read replacement text from a local file (- for stdin)",
++      )
++      .option(
++        "--all",
++        "Replace every occurrence instead of requiring a unique match",
++      )
++      .option("--root <path>", "Confining root path")
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(async (filePath: string, opts: FileEditOptions) => {
++      if (opts.findFile === "-" && opts.replaceFile === "-") {
++        throw new Error(
++          "Cannot read both --find-file and --replace-file from stdin.",
++        );
++      }
++      const findText = await readTextOption({
++        fileFlag: "--find-file",
++        filePath: opts.findFile,
++        inlineFlag: "--find",
++        inlineValue: opts.find,
++      });
++      if (findText.length === 0) {
++        throw new Error("--find text must not be empty.");
++      }
++      const replaceText = await readTextOption({
++        fileFlag: "--replace-file",
++        filePath: opts.replaceFile,
++        inlineFlag: "--replace",
++        inlineValue: opts.replace,
++      });
++      const target = await resolveFileTarget(opts, getUrl());
++      const sdk = createCliBbSdk(getUrl());
++      const existing = await sdk.files.read({
++        path: filePath,
++        ...target,
++      });
++      if (existing.contentEncoding !== "utf8") {
++        throw new Error(`Cannot edit binary file ${filePath}.`);
++      }
++      const segments = existing.content.split(findText);
++      const matchCount = segments.length - 1;
++      if (matchCount === 0) {
++        throw new Error(`Target text not found in ${filePath}.`);
++      }
++      if (matchCount > 1 && opts.all !== true) {
++        throw new Error(
++          `Target text matched ${matchCount} times in ${filePath}; narrow --find or pass --all.`,
++        );
++      }
++      const updated =
++        opts.all === true
++          ? segments.join(replaceText)
++          : existing.content.replace(findText, () => replaceText);
++      const replacements = opts.all === true ? matchCount : 1;
++      const writeResult = await sdk.files.write({
++        path: filePath,
++        ...target,
++        content: updated,
++        contentEncoding: "utf8",
++        expectedSha256: existing.sha256,
++      });
++      if (writeResult.outcome !== "written") {
++        throw new CliExitError(
++          `Write conflict for ${filePath}; file changed during edit.`,
++          1,
++          {
++            code: "write_conflict",
++            hint: "Retry the edit against the latest file contents.",
++          },
++        );
++      }
++      if (
++        outputJson(opts, {
++          outcome: writeResult.outcome,
++          path: filePath,
++          replacements,
++          sha256: writeResult.sha256,
++          sizeBytes: writeResult.sizeBytes,
++        })
++      ) {
++        return;
++      }
++      console.log(
++        `Edited ${filePath} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
++      );
++    }),
++  );
+ 
+-  file
+-    .command("mkdir <path>")
+-    .description("Create a directory")
+-    .option("--recursive", "Create missing parent directories")
+-    .option("--host <id>", "Machine ID")
+-    .option("--root <path>", "Confining root path")
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(
+-        async (
+-          path: string,
+-          opts: FileTargetOptions & { recursive?: boolean },
+-        ) => {
+-          const result = await createCliBbSdk(getUrl()).files.mkdir({
+-            path,
+-            ...commonTarget(opts),
+-            recursive: opts.recursive,
+-          });
+-          if (outputJson(opts, result)) return;
+-          console.log(`Created directory ${path}`);
+-        },
+-      ),
+-    );
++  addMachineTargetOptions(
++    file
++      .command("list <path>")
++      .description("Recursively list files")
++      .option("--query <query>", "Fuzzy path query")
++      .option("--limit <count>", "Maximum entries")
++      .option("--no-hidden", "Skip dot-prefixed files and directories")
++      .option(
++        "--exclude <names...>",
++        "Entry names or root-relative paths (using /) to skip instead of the default set",
++      )
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(async (filePath: string, opts: FileListOptions) => {
++      const target = await resolveFileTarget(opts, getUrl());
++      const limit = parseLimit(opts.limit);
++      const result = await createCliBbSdk(getUrl()).files.list({
++        path: filePath,
++        ...listFilterArgs(opts),
++        ...(target.hostId ? { hostId: target.hostId } : {}),
++        ...(opts.query ? { query: opts.query } : {}),
++        ...(limit ? { limit } : {}),
++      });
++      if (outputJson(opts, result)) return;
++      for (const entry of result.files) console.log(entry.path);
++    }),
++  );
+ 
+-  file
+-    .command("move <source> <destination>")
+-    .description("Move a file or directory")
+-    .option("--host <id>", "Machine ID")
+-    .option("--root <path>", "Confining root path")
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(
+-        async (
+-          source: string,
+-          destination: string,
+-          opts: FileTargetOptions,
+-        ) => {
+-          const result = await createCliBbSdk(getUrl()).files.move({
+-            sourcePath: source,
+-            destinationPath: destination,
+-            ...commonTarget(opts),
+-          });
+-          if (outputJson(opts, result)) return;
+-          console.log(`Moved ${source} to ${destination}`);
+-        },
+-      ),
+-    );
++  addMachineTargetOptions(
++    file
++      .command("paths <path>")
++      .description("List matching files and directories")
++      .option("--query <query>", "Fuzzy path query")
++      .option("--limit <count>", "Maximum entries")
++      .option("--files", "Include files")
++      .option("--directories", "Include directories")
++      .option("--no-hidden", "Skip dot-prefixed files and directories")
++      .option(
++        "--exclude <names...>",
++        "Entry names or root-relative paths (using /) to skip instead of the default set",
++      )
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(async (filePath: string, opts: FileListOptions) => {
++      const target = await resolveFileTarget(opts, getUrl());
++      const includeFiles = opts.files || !opts.directories;
++      const includeDirectories = opts.directories || !opts.files;
++      const limit = parseLimit(opts.limit);
++      const result = await createCliBbSdk(getUrl()).files.listPaths({
++        path: filePath,
++        includeFiles,
++        includeDirectories,
++        ...listFilterArgs(opts),
++        ...(target.hostId ? { hostId: target.hostId } : {}),
++        ...(opts.query ? { query: opts.query } : {}),
++        ...(limit ? { limit } : {}),
++      });
++      if (outputJson(opts, result)) return;
++      for (const entry of result.paths)
++        console.log(`${entry.kind}\t${entry.path}`);
++    }),
++  );
+ 
+-  file
+-    .command("remove <path>")
+-    .description("Remove a file or directory")
+-    .option("--recursive", "Remove a directory recursively")
+-    .option("--yes", "Skip the confirmation prompt")
+-    .option("--host <id>", "Machine ID")
+-    .option("--root <path>", "Confining root path")
+-    .option("--json", "Print machine-readable JSON output")
+-    .action(
+-      action(async (path: string, opts: FileRemoveOptions) => {
+-        if (!opts.yes && !(await confirmDestructiveAction(`Remove ${path}?`)))
+-          return;
+-        const result = await createCliBbSdk(getUrl()).files.remove({
+-          path,
+-          ...commonTarget(opts),
++  addMachineTargetOptions(
++    file
++      .command("mkdir <path>")
++      .description("Create a directory")
++      .option("--recursive", "Create missing parent directories")
++      .option("--root <path>", "Confining root path")
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(
++      async (
++        filePath: string,
++        opts: FileTargetOptions & { recursive?: boolean },
++      ) => {
++        const target = await resolveFileTarget(opts, getUrl());
++        const result = await createCliBbSdk(getUrl()).files.mkdir({
++          path: filePath,
++          ...target,
+           recursive: opts.recursive,
+         });
+         if (outputJson(opts, result)) return;
+-        console.log(`Removed ${path}`);
+-      }),
+-    );
++        console.log(`Created directory ${filePath}`);
++      },
++    ),
++  );
++
++  addMachineTargetOptions(
++    file
++      .command("move <source> <destination>")
++      .description("Move a file or directory")
++      .option("--root <path>", "Confining root path")
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(
++      async (source: string, destination: string, opts: FileTargetOptions) => {
++        const target = await resolveFileTarget(opts, getUrl());
++        const result = await createCliBbSdk(getUrl()).files.move({
++          sourcePath: source,
++          destinationPath: destination,
++          ...target,
++        });
++        if (outputJson(opts, result)) return;
++        console.log(`Moved ${source} to ${destination}`);
++      },
++    ),
++  );
++
++  addMachineTargetOptions(
++    file
++      .command("remove <path>")
++      .description("Remove a file or directory")
++      .option("--recursive", "Remove a directory recursively")
++      .option("--yes", "Skip the confirmation prompt")
++      .option("--root <path>", "Confining root path")
++      .option("--json", "Print machine-readable JSON output"),
++  ).action(
++    action(async (filePath: string, opts: FileRemoveOptions) => {
++      if (
++        !opts.yes &&
++        !(await confirmDestructiveAction(`Remove ${filePath}?`))
++      ) {
++        return;
++      }
++      const target = await resolveFileTarget(opts, getUrl());
++      const result = await createCliBbSdk(getUrl()).files.remove({
++        path: filePath,
++        ...target,
++        recursive: opts.recursive,
++      });
++      if (outputJson(opts, result)) return;
++      console.log(`Removed ${filePath}`);
++    }),
++  );
+ }
+diff --git a/apps/cli/src/commands/terminal-script.ts b/apps/cli/src/commands/terminal-script.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d289c2424cc8a6d765d63720ae842ed3c50f838
+--- /dev/null
++++ b/apps/cli/src/commands/terminal-script.ts
+@@ -0,0 +1,279 @@
++import { randomBytes } from "node:crypto";
++import { readFile } from "node:fs/promises";
++import path from "node:path";
++import type { BbSdk, TerminalCreateScope } from "@bb/sdk";
++import { CliUsageError } from "../action.js";
++import { readStdinBuffer } from "./file.js";
++
++export type ScriptInterpreter =
++  | "python"
++  | "node"
++  | "powershell"
++  | "pwsh"
++  | "cmd"
++  | "bash"
++  | "sh";
++
++export type ScriptInterpreterOption = "auto" | ScriptInterpreter;
++
++const VALID_INTERPRETERS: ReadonlySet<string> = new Set<ScriptInterpreterOption>(
++  ["auto", "python", "node", "powershell", "pwsh", "cmd", "bash", "sh"],
++);
++
++const DEFAULT_EXTENSION_BY_INTERPRETER: Record<ScriptInterpreter, string> = {
++  bash: ".sh",
++  cmd: ".cmd",
++  node: ".js",
++  powershell: ".ps1",
++  pwsh: ".ps1",
++  python: ".py",
++  sh: ".sh",
++};
++
++const COMPATIBLE_EXTENSIONS: Record<ScriptInterpreter, ReadonlySet<string>> = {
++  bash: new Set([".bash", ".sh"]),
++  cmd: new Set([".bat", ".cmd"]),
++  node: new Set([".cjs", ".js", ".mjs"]),
++  powershell: new Set([".ps1"]),
++  pwsh: new Set([".ps1"]),
++  python: new Set([".py"]),
++  sh: new Set([".sh"]),
++};
++
++const INTERPRETER_BY_EXTENSION: Readonly<Record<string, ScriptInterpreter>> = {
++  ".bash": "bash",
++  ".bat": "cmd",
++  ".cjs": "node",
++  ".cmd": "cmd",
++  ".js": "node",
++  ".mjs": "node",
++  ".ps1": "powershell",
++  ".py": "python",
++  ".sh": "sh",
++};
++
++const UTF8_BOM = "\uFEFF";
++
++export function parseScriptInterpreter(
++  value: string | undefined,
++): ScriptInterpreterOption {
++  if (value === undefined) return "auto";
++  const normalized = value.trim().toLowerCase();
++  if (!VALID_INTERPRETERS.has(normalized)) {
++    throw new CliUsageError({
++      code: "invalid_value",
++      hint: "Valid --interpreter values: auto, python, node, powershell, pwsh, cmd, bash, sh.",
++      message: `Unsupported --interpreter '${value}'`,
++    });
++  }
++  return normalized as ScriptInterpreterOption;
++}
++
++export function isWindowsHostPath(value: string): boolean {
++  return /^[A-Za-z]:[\\/]/u.test(value) || value.startsWith("\\\\");
++}
++
++function inferInterpreterFromShebang(content: string): ScriptInterpreter | null {
++  const firstLine = content.split(/\r?\n/u, 1)[0]?.trim() ?? "";
++  if (!firstLine.startsWith("#!")) return null;
++  const line = firstLine.toLowerCase();
++  if (/\bpython(?:3(?:\.\d+)?)?\b/u.test(line)) return "python";
++  if (/\bnode(?:js)?\b/u.test(line)) return "node";
++  if (/\bpwsh\b/u.test(line)) return "pwsh";
++  if (/\bpowershell\b/u.test(line)) return "powershell";
++  if (/\bbash\b/u.test(line)) return "bash";
++  if (/\b(?:sh|zsh|dash)\b/u.test(line)) return "sh";
++  return null;
++}
++
++export function resolveInterpreterAndExtension(args: {
++  content: string;
++  interpreter: ScriptInterpreterOption;
++  isWindows: boolean;
++  scriptPath: string;
++}): { extension: string; interpreter: ScriptInterpreter } {
++  const rawExt =
++    args.scriptPath === "-"
++      ? ""
++      : path.extname(args.scriptPath).toLowerCase();
++  const resolved: ScriptInterpreter =
++    args.interpreter !== "auto"
++      ? args.interpreter
++      : (INTERPRETER_BY_EXTENSION[rawExt] ??
++        inferInterpreterFromShebang(args.content) ??
++        (args.isWindows ? "powershell" : "sh"));
++  const extension = COMPATIBLE_EXTENSIONS[resolved].has(rawExt)
++    ? rawExt
++    : DEFAULT_EXTENSION_BY_INTERPRETER[resolved];
++  return { extension, interpreter: resolved };
++}
++
++export function prepareScriptContent(args: {
++  content: string;
++  interpreter: ScriptInterpreter;
++  isWindows: boolean;
++}): string {
++  if (args.interpreter === "cmd") {
++    return args.content.replace(/\r?\n/gu, "\r\n");
++  }
++  if (
++    args.interpreter === "powershell" &&
++    args.isWindows &&
++    !args.content.startsWith(UTF8_BOM)
++  ) {
++    return `${UTF8_BOM}${args.content}`;
++  }
++  return args.content;
++}
++
++export function buildScriptArgv(args: {
++  interpreter: ScriptInterpreter;
++  isWindows: boolean;
++  remoteScriptPath: string;
++  scriptArgs: readonly string[];
++}): string[] {
++  switch (args.interpreter) {
++    case "python":
++      return [
++        args.isWindows ? "python" : "python3",
++        args.remoteScriptPath,
++        ...args.scriptArgs,
++      ];
++    case "node":
++      return ["node", args.remoteScriptPath, ...args.scriptArgs];
++    case "powershell":
++      return [
++        "powershell",
++        "-NoProfile",
++        "-ExecutionPolicy",
++        "Bypass",
++        "-File",
++        args.remoteScriptPath,
++        ...args.scriptArgs,
++      ];
++    case "pwsh":
++      return [
++        "pwsh",
++        "-NoProfile",
++        "-File",
++        args.remoteScriptPath,
++        ...args.scriptArgs,
++      ];
++    case "cmd":
++      return ["cmd", "/d", "/c", args.remoteScriptPath, ...args.scriptArgs];
++    case "bash":
++      return ["bash", args.remoteScriptPath, ...args.scriptArgs];
++    case "sh":
++      return ["sh", args.remoteScriptPath, ...args.scriptArgs];
++  }
++}
++
++async function resolveScopeHostId(
++  scope: TerminalCreateScope,
++  sdk: BbSdk,
++): Promise<string> {
++  if (scope.kind === "host_path") {
++    return scope.hostId;
++  }
++  if (scope.kind === "environment") {
++    const environment = await sdk.environments.get({
++      environmentId: scope.environmentId,
++    });
++    return environment.hostId;
++  }
++  const thread = await sdk.threads.get({ threadId: scope.threadId });
++  if (!thread.environmentId) {
++    throw new CliUsageError({
++      code: "invalid_value",
++      hint: "Target an environment or machine with --environment or --machine.",
++      message: `Thread ${scope.threadId} has no environment to stage --script.`,
++    });
++  }
++  const environment = await sdk.environments.get({
++    environmentId: thread.environmentId,
++  });
++  return environment.hostId;
++}
++
++export interface StagedRemoteScript {
++  argv: string[];
++  cleanup: () => Promise<void>;
++  defaultTitle: string;
++  hostId: string;
++  interpreter: ScriptInterpreter;
++  remoteScriptPath: string;
++}
++
++export async function stageRemoteScript(args: {
++  interpreter: ScriptInterpreterOption;
++  scope: TerminalCreateScope;
++  scriptArgs: readonly string[];
++  scriptPath: string;
++  sdk: BbSdk;
++  stdin?: NodeJS.ReadableStream;
++}): Promise<StagedRemoteScript> {
++  const rawContent =
++    args.scriptPath === "-"
++      ? (await readStdinBuffer(args.stdin)).toString("utf8")
++      : await readFile(args.scriptPath, "utf8");
++  if (rawContent.trim().length === 0) {
++    throw new CliUsageError({
++      code: "invalid_value",
++      hint: "Provide non-empty script contents via --script <path> or stdin (--script -).",
++      message: "Script content must not be empty",
++    });
++  }
++  const hostId = await resolveScopeHostId(args.scope, args.sdk);
++  const host = await args.sdk.hosts.get({ hostId });
++  if (!host.threadStorageRootPath) {
++    throw new CliUsageError({
++      code: "invalid_value",
++      hint: "Ensure the target machine daemon is connected and initialized.",
++      message: `Machine '${host.name}' has no threadStorageRootPath available for staging --script.`,
++    });
++  }
++  const isWindows = isWindowsHostPath(host.threadStorageRootPath);
++  const { extension, interpreter } = resolveInterpreterAndExtension({
++    content: rawContent,
++    interpreter: args.interpreter,
++    isWindows,
++    scriptPath: args.scriptPath,
++  });
++  const preparedContent = prepareScriptContent({
++    content: rawContent,
++    interpreter,
++    isWindows,
++  });
++  const joinPath = isWindows ? path.win32.join : path.posix.join;
++  const remoteScriptPath = joinPath(
++    host.threadStorageRootPath,
++    "_cli-scripts",
++    `run_${randomBytes(6).toString("hex")}${extension}`,
++  );
++  await args.sdk.files.write({
++    content: preparedContent,
++    contentEncoding: "utf8",
++    createParents: true,
++    hostId,
++    path: remoteScriptPath,
++  });
++  const label =
++    args.scriptPath === "-" ? "stdin" : path.basename(args.scriptPath);
++  return {
++    argv: buildScriptArgv({
++      interpreter,
++      isWindows,
++      remoteScriptPath,
++      scriptArgs: args.scriptArgs,
++    }),
++    cleanup: async () => {
++      await args.sdk.files
++        .remove({ hostId, path: remoteScriptPath })
++        .catch(() => undefined);
++    },
++    defaultTitle: `script: ${label} (${interpreter})`,
++    hostId,
++    interpreter,
++    remoteScriptPath,
++  };
++}
+diff --git a/apps/cli/src/commands/terminal.ts b/apps/cli/src/commands/terminal.ts
+index a5892cee2ffe4ec9693865d4bc5fca4bbabcd664..51e4012c2d7b78653fda40e716c157e9d8a77ac7 100644
+--- a/apps/cli/src/commands/terminal.ts
++++ b/apps/cli/src/commands/terminal.ts
+@@ -24,6 +24,10 @@ import { terminalScopeHint } from "../context-hints.js";
+ import { durationHelp, parseDurationMs } from "../duration.js";
+ import { columnWidths, printBorderlessTable } from "../table.js";
+ import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
++import {
++  parseScriptInterpreter,
++  stageRemoteScript,
++} from "./terminal-script.js";
+ import {
+   DEFAULT_TERMINAL_WAIT_MAX_OUTPUT_BYTES,
+   describeTerminalExit,
+@@ -70,9 +74,11 @@ interface TerminalRunOptions extends TerminalJsonOptions, TerminalScopeOptions {
+   cols?: string;
+   contains?: string;
+   id?: string;
++  interpreter?: string;
+   maxOutputBytes: string;
+   regex?: string;
+   rows?: string;
++  script?: string;
+   timeout: string;
+   title?: string;
+ }
+@@ -219,6 +225,14 @@ export function registerTerminalCommands(
+         "Run in a terminal with this ID (term_ plus 10 characters); a retry with the same ID fails instead of running twice",
+       )
+       .option("--title <title>", "Terminal title (default: the command)")
++      .option(
++        "--script <path>",
++        "Upload a local script file (- for stdin) to the target machine, run it, and remove the temporary copy on exit",
++      )
++      .option(
++        "--interpreter <name>",
++        "Interpreter for --script: auto, python, node, powershell, pwsh, cmd, bash, sh (default: auto)",
++      )
+       .option(
+         "--cols <n>",
+         `Initial terminal columns (default: ${DEFAULT_COLS})`,
+@@ -227,7 +241,14 @@ export function registerTerminalCommands(
+       .option("--json", "Print machine-readable JSON output"),
+   ).action(
+     action(async (commandParts: string[], opts: TerminalRunOptions) => {
+-      if (commandParts.length === 0) {
++      if (opts.interpreter !== undefined && opts.script === undefined) {
++        throw new CliUsageError({
++          code: "invalid_value",
++          hint: "Pass --script <path|-> together with --interpreter.",
++          message: "--interpreter requires --script",
++        });
++      }
++      if (opts.script === undefined && commandParts.length === 0) {
+         throw new CliUsageError({
+           code: "missing_required",
+           hint: RUN_USAGE_EXAMPLE,
+@@ -245,12 +266,50 @@ export function registerTerminalCommands(
+       const cols = parsePositiveInteger(opts.cols, DEFAULT_COLS, "--cols");
+       const rows = parsePositiveInteger(opts.rows, DEFAULT_ROWS, "--rows");
+       const sdk = createCliBbSdk(getUrl());
++      const scope = await resolveTerminalCreateScope(opts, getUrl());
++      if (opts.script !== undefined) {
++        const interpreter = parseScriptInterpreter(opts.interpreter);
++        const staged = await stageRemoteScript({
++          interpreter,
++          scope,
++          scriptArgs: commandParts,
++          scriptPath: opts.script,
++          sdk,
++        });
++        let shouldCleanup = true;
++        try {
++          const session = await createRunTerminal({
++            argv: staged.argv,
++            cols,
++            id: opts.id,
++            rows,
++            scope,
++            sdk,
++            title: opts.title ?? staged.defaultTitle,
++          });
++          const report = await observeTerminal({
++            plan,
++            sdk,
++            terminalId: session.id,
++          });
++          shouldCleanup = report.result.status !== "running";
++          reportTerminalObservation({
++            json: opts.json === true,
++            report,
++          });
++        } finally {
++          if (shouldCleanup) {
++            await staged.cleanup();
++          }
++        }
++        return;
++      }
+       const session = await createRunTerminal({
+         argv: commandParts,
+         cols,
+         id: opts.id,
+         rows,
+-        scope: await resolveTerminalCreateScope(opts, getUrl()),
++        scope,
+         sdk,
+         title: opts.title,
+       });
+diff --git a/packages/templates/src/templates/bb-guide-customization.md b/packages/templates/src/templates/bb-guide-customization.md
+index ae8955c23774139db9dd5c30dadc4ab6ab5defa9..45ac272144356a32464193cf6a5fe7a738cc9c49 100644
+--- a/packages/templates/src/templates/bb-guide-customization.md
++++ b/packages/templates/src/templates/bb-guide-customization.md
+@@ -452,20 +452,29 @@ Sidebar width and open state are per window and stay local to the browser.
+ 
+ Host files and voice transcription
+ 
+-bb file read|write|list|paths|mkdir|move|remove ...
++bb file read|write|edit|list|paths|mkdir|move|remove ...
+ bb voice transcribe <audio-file> [--type <mime>] [--prompt <context>]
+ --type defaults to audio/webm
+ 
+-`bb file` supports `--host` for remote machines and `--root` on mutating
+-commands to confine access beneath an absolute directory. `bb file write`
+-takes exactly one of `--content` or `--stdin`; `bb file paths` lists files and
+-directories unless `--files` or `--directories` narrows it. `bb file list` and
+-`bb file paths` include dot-prefixed entries; pass `--no-hidden` to skip them.
+-Both skip a default set of dependency and cache directories such as
+-`node_modules`, `.venv`, `.pnpm-store`, and root-relative `.claude/worktrees`;
+-`--exclude <names...>` replaces that set. Entries match basenames at any depth
+-or exact root-relative paths using `/` separators. Use
+-`--json` for metadata and machine-readable results.
++`bb file` supports `--machine <id-or-name>` (alias `--host <id-or-name>`) for
++remote machines and `--root` to confine access beneath an absolute directory.
++- `bb file read <path> [--output <local-path>]`: print a remote file, or save
++  decoded UTF-8/binary bytes locally with `--output`.
++- `bb file write <path>`: takes exactly one of `--content <text>`, `--stdin`,
++  or `--from <local-path>` (automatically uploads binary files via base64).
++  Supports `--create-parents` and `--expected-sha256 <hash>`.
++- `bb file edit <path>`: atomic in-place text replacement on a UTF-8 file using
++  `--find <text>` or `--find-file <local-path|->` and `--replace <text>` or
++  `--replace-file <local-path|->` (`--all` replaces every match; otherwise the
++  match must be unique). Verifies the file's SHA-256 on write.
++- `bb file paths` lists files and directories unless `--files` or
++  `--directories` narrows it. `bb file list` and `bb file paths` include
++  dot-prefixed entries; pass `--no-hidden` to skip them. Both skip a default
++  set of dependency and cache directories such as `node_modules`, `.venv`,
++  `.pnpm-store`, and root-relative `.claude/worktrees`; `--exclude <names...>`
++  replaces that set. Entries match basenames at any depth or exact
++  root-relative paths using `/` separators. Use `--json` for metadata and
++  machine-readable results.
+ 
+ `bb file remove` needs `--yes` without a terminal. `bb file remove --recursive`
+ and `sdk.files.remove({ recursive: true, ... })` first stop processes whose
+diff --git a/packages/templates/src/templates/bb-guide-terminals.md b/packages/templates/src/templates/bb-guide-terminals.md
+index 76bdffd26f49a162ac30571eb1fce958a1c4f058..0f5e131e33421fe9c641c73e7828f2e5a4d59428 100644
+--- a/packages/templates/src/templates/bb-guide-terminals.md
++++ b/packages/templates/src/templates/bb-guide-terminals.md
+@@ -110,7 +110,10 @@ run` to run a command on another machine or in another environment and get its
+ output and exit code in one call. It takes the same scope flags as `create`:
+ 
+   bb terminal run --machine <id-or-name> --cwd <path> -- <program> [args...]
++  bb terminal run --machine <id-or-name> --cwd <path> --script <path|-> [--interpreter <name>] [-- args...]
+   bb terminal run --environment <environment-id> -- <program> [args...]
++    --script <path>                       Upload a local script (- for stdin), run it, and delete the temp copy on exit
++    --interpreter <name>                  Interpreter for --script: auto, python, node, powershell, pwsh, cmd, bash, sh (default: auto)
+     --contains <text>                     Return once the output contains text
+     --regex <pattern>                     Return once the output matches regex
+     --timeout <duration>                  Stop waiting after this long; the command keeps running (default: 30s)
+@@ -120,6 +123,14 @@ output and exit code in one call. It takes the same scope flags as `create`:
+     --cols <n>, --rows <n>                As for create
+     --json                                Same shape as terminal wait --json
+ 
++For reading, writing, editing, or listing files on another machine, use
++`bb file read|write|edit|list --machine <id-or-name>` (see
++`bb guide customization`) instead of shell commands. For multi-line or
++quote-heavy scripts — especially on Windows PowerShell 5.1 — use
++`bb terminal run --script - --interpreter <python|node|powershell|cmd|bash|sh>`
++(or `--script <local-file>`) instead of encoding scripts into inline
++base64/zlib one-liners.
++
+ Pass the program and its arguments after `--`; the machine quotes them for its
+ shell, as `terminal create -- ...` does. Write `sh -c '...'` (or the machine's
+ shell) for pipes and `&&`. The command runs in a new terminal, so it appears in
+diff --git a/plugins/bb-guide/introduction.ts b/plugins/bb-guide/introduction.ts
+index ff95adbcdc95c25412a351d962e23a4df7bea39b..f94464fce9775a9b3ddc76366dd7b78fdb43da1a 100644
+--- a/plugins/bb-guide/introduction.ts
++++ b/plugins/bb-guide/introduction.ts
+@@ -10,4 +10,5 @@ export const introduction = [
+   "- Reference a BB thread as `@thread:thr_abc123`, or one of its messages as `@thread:thr_abc123#msg=42`, substituting actual IDs, so bb renders the correct project-aware link. Do not construct thread URLs manually.",
+   "- Use Markdown links for files, artifacts, and URLs you want the user to open; bb is a visual IDE and renders them as clickable links.",
+   "- To understand an attached audio file, such as a voice memo, run `bb voice transcribe <path>`; it transcribes with the voice service the user configured in bb, so do not install or look for another transcription tool.",
++  "- For files or multi-line scripts on another machine, use `bb file read|write|edit|list --machine <id-or-name>` and `bb terminal run --machine <id-or-name> --script - --interpreter <python|node|powershell|pwsh|cmd|bash|sh>`; never tunnel files or scripts through inline base64/zlib terminal commands.",
+ ].join("\n");
+diff --git a/plugins/bb-guide/skills/bb-cli/SKILL.md b/plugins/bb-guide/skills/bb-cli/SKILL.md
+index a1afab36580e8fb6466126bf51b5f23da1bd7a66..2ad7390e33efc58ce588e5646a4b954017b62ff5 100644
+--- a/plugins/bb-guide/skills/bb-cli/SKILL.md
++++ b/plugins/bb-guide/skills/bb-cli/SKILL.md
+@@ -33,8 +33,9 @@ bb status --json
+ | Sign other browsers, phones, or CLIs in; list or revoke signed-in devices | `bb guide machines`            |
+ | Projects, sources, attachments, project files                             | `bb guide projects`            |
+ | Providers, models, service tiers, custom models                           | `bb guide providers`           |
+-| Run a command on another machine; dev servers and long-running commands   | `bb guide terminals`           |
+-| Settings, keyboard shortcuts, sidebar preferences, themes, files, voice   | `bb guide customization`       |
++| Run a command or script on another machine; dev servers and terminals     | `bb guide terminals`           |
++| Read, write, edit, or list files on another machine (`bb file`)           | `bb guide customization`       |
++| Settings, keyboard shortcuts, sidebar preferences, themes, voice          | `bb guide customization`       |
+ | `AGENTS.md` and skills                                                    | `bb guide agent-configuration` |
+ | Plugins and marketplaces                                                  | `bb guide plugins`             |
+ | Scheduled work                                                            | the `automations` skill        |
+@@ -52,6 +53,10 @@ A plugin's commands and settings are documented in that plugin's own skill.
+   default host is uncertain, and query provider models on the machine that will
+   run the thread.
+ - Keep file paths on the machine that owns the selected workspace.
++- For files on another machine, use `bb file read|write|edit|list --machine <name>`
++  (supports `--from`, `--output`, and `--stdin`). For multi-line or Windows
++  scripts, use `bb terminal run --machine <name> --script - --interpreter <...>`
++  instead of inline base64/zlib terminal wrappers.
+ - Use `--json` when output controls later work. Parse stdout only: a failure
+   prints the error envelope on stdout and the message on stderr, so `2>&1`
+   corrupts the JSON.
+diff --git a/plugins/bb-guide/skills/bb-cli/references/command-index.md b/plugins/bb-guide/skills/bb-cli/references/command-index.md
+index 350d25c69926704b32bf7e48249bad19ab935e58..999655d964558031fea37569ea0a582c412bb8fc 100644
+--- a/plugins/bb-guide/skills/bb-cli/references/command-index.md
++++ b/plugins/bb-guide/skills/bb-cli/references/command-index.md
+@@ -272,6 +272,7 @@ It lists primary and selected-only models. Use `--selected-model <model-id>` to
+ - `bb file`
+ - `bb file read`
+ - `bb file write`
++- `bb file edit`
+ - `bb file list`
+ - `bb file paths`
+ - `bb file mkdir`

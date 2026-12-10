@@ -1,0 +1,16 @@
+# Dependencies and build outputs
+node_modules/
+plugins/*/node_modules/
+plugins/*/dist/
+plugins/*/.turbo/
+
+# Temporary and OS files
+.DS_Store
+*.tmp
+*.bak
+*.swp
+.idea/
+.vscode/
+
+# Local environment overrides (if placed in repo)
+config/nightly-patches.env

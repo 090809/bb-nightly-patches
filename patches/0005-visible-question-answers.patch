@@ -1,0 +1,1373 @@
+diff --git a/apps/app/src/components/thread/timeline/QuestionAnswerCard.test.tsx b/apps/app/src/components/thread/timeline/QuestionAnswerCard.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a6982336e793a91e4b910da4ec4b54cb0563d65
+--- /dev/null
++++ b/apps/app/src/components/thread/timeline/QuestionAnswerCard.test.tsx
+@@ -0,0 +1,213 @@
++// @vitest-environment jsdom
++
++import { cleanup, fireEvent, render, screen } from "@testing-library/react";
++import { afterEach, describe, expect, it } from "vitest";
++import type { ReactElement } from "react";
++import { MemoryRouter } from "react-router-dom";
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import type { PluginTimelineRendererProps } from "@get-bb/plugin-sdk";
++import { formRow, questionRow } from "@/test/fixtures/thread-timeline-rows";
++import {
++  resetPluginSlotStoreForTest,
++  setPluginSlotRegistrations,
++} from "@/lib/plugin-slots";
++import { makePluginRegistrationSet as registrationSet } from "@/test/fixtures/plugins";
++import { ThreadProviderContext } from "../thread-provider-context";
++import { ThreadTimelineRows } from "./ThreadTimelineRows";
++
++function renderTimeline(ui: ReactElement) {
++  return render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter>
++        <ThreadProviderContext.Provider
++          value={{
++            providerId: "acp-antigravity-acp",
++            pluginId: "provider-acp",
++          }}
++        >
++          {ui}
++        </ThreadProviderContext.Provider>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++afterEach(() => {
++  cleanup();
++  resetPluginSlotStoreForTest();
++});
++
++describe("QuestionAnswerCard in ThreadTimelineRows", () => {
++  it("renders a submitted ask-user-question form expanded by default with separated notes and toggles collapse", () => {
++    const row = formRow({
++      payload: {
++        questions: [
++          {
++            question: "Which execution mode?",
++            header: "Strategy",
++            options: [
++              { label: "Inline", description: "Run in current thread" },
++              { label: "Workflow", description: "Run in background" },
++            ],
++            multiSelect: false,
++          },
++          {
++            question: "What review depth?",
++            header: "Depth",
++            options: [
++              { label: "Full review", description: "Detailed pass" },
++              { label: "Quick scan", description: "Surface pass" },
++            ],
++            multiSelect: false,
++          },
++        ],
++        answers: {
++          "Which execution mode?": "Inline",
++          "What review depth?": "Full review; focus on migrations",
++        },
++        annotations: {
++          "What review depth?": {
++            notes: "focus on migrations",
++          },
++        },
++      },
++    });
++
++    renderTimeline(
++      <ThreadTimelineRows
++        threadId="thr_main"
++        threadRuntimeDisplayStatus="idle"
++        timelineRows={[row]}
++      />,
++    );
++
++    const card = screen.getByTestId("question-answer-card");
++    const toggle = screen.getByRole("button", { expanded: true });
++    expect(toggle.textContent).toContain("Answered");
++    expect(toggle.textContent).toContain("2 questions");
++    expect(card.textContent).toContain("Strategy");
++    expect(card.textContent).toContain("Which execution mode?");
++    expect(card.textContent).toContain("Inline");
++    expect(card.textContent).toContain("Depth");
++    expect(card.textContent).toContain("What review depth?");
++    expect(card.textContent).toContain("Full review");
++    expect(card.textContent).toContain("focus on migrations");
++    expect(card.textContent).not.toContain("Full review; focus on migrations");
++
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("false");
++    expect(toggle.textContent).toContain("Inline · Full review");
++    expect(card.textContent).not.toContain("focus on migrations");
++
++    fireEvent.click(toggle);
++    expect(toggle.getAttribute("aria-expanded")).toBe("true");
++    expect(card.textContent).toContain("focus on migrations");
++  });
++
++  it("renders a native answered user_question row expanded by default with selected labels and free-text note", () => {
++    const row = questionRow({
++      lifecycle: "answered",
++      status: "completed",
++      questions: [
++        {
++          id: "scope",
++          prompt: "Which areas should I update?",
++          shortLabel: "Scope",
++          multiSelect: true,
++          options: [
++            { value: "app", label: "App UI" },
++            { value: "tests", label: "Tests" },
++          ],
++          allowFreeText: true,
++          required: true,
++        },
++        {
++          id: "extra",
++          prompt: "Anything else?",
++          shortLabel: "Notes",
++          multiSelect: false,
++          allowFreeText: true,
++          required: false,
++        },
++      ],
++      answers: {
++        scope: {
++          selected: ["app", "tests"],
++          freeText: "Keep it compact",
++        },
++      },
++    });
++
++    renderTimeline(
++      <ThreadTimelineRows
++        threadId="thr_main"
++        threadRuntimeDisplayStatus="idle"
++        timelineRows={[row]}
++      />,
++    );
++
++    const card = screen.getByTestId("question-answer-card");
++    expect(card.textContent).toContain("Scope");
++    expect(card.textContent).toContain("Which areas should I update?");
++    expect(card.textContent).toContain("App UI, Tests");
++    expect(card.textContent).toContain("Keep it compact");
++    expect(card.textContent).toContain("Anything else?");
++    expect(card.textContent).toContain("No answer");
++  });
++
++  it("falls back to presentation detail when an ask-user-question form has no structured payload", () => {
++    const row = formRow({
++      payload: null,
++      presentation: {
++        label: { pending: "Asking a question", completed: "Asked" },
++        icon: { glyph: "MessageQuestion" },
++        title: "Answered legacy question",
++        detail: "- Legacy prompt — Legacy answer",
++      },
++    });
++
++    renderTimeline(
++      <ThreadTimelineRows
++        threadId="thr_main"
++        threadRuntimeDisplayStatus="idle"
++        timelineRows={[row]}
++      />,
++    );
++
++    const card = screen.getByTestId("question-answer-card");
++    expect(card.textContent).toContain("Legacy prompt — Legacy answer");
++  });
++
++  it("defers to a registered custom plugin timeline renderer for ask-user-question forms", () => {
++    function CustomAskRenderer({ row }: PluginTimelineRendererProps) {
++      return <div data-testid="custom-ask-renderer">{row.kind}</div>;
++    }
++
++    setPluginSlotRegistrations(
++      "ask-user-question",
++      registrationSet({
++        timelineRenderers: [
++          {
++            kind: "ask-user-question/ask-user-question",
++            component: CustomAskRenderer,
++          },
++        ],
++      }),
++    );
++
++    const row = formRow();
++    renderTimeline(
++      <ThreadTimelineRows
++        threadId="thr_main"
++        threadRuntimeDisplayStatus="idle"
++        timelineRows={[row]}
++        initialExpanded={new Set([row.id])}
++      />,
++    );
++
++    expect(screen.queryByTestId("question-answer-card")).toBeNull();
++    expect(screen.getByTestId("custom-ask-renderer").textContent).toBe(
++      "ask-user-question/ask-user-question",
++    );
++  });
++});
+diff --git a/apps/app/src/components/thread/timeline/QuestionAnswerCard.tsx b/apps/app/src/components/thread/timeline/QuestionAnswerCard.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc224c47b269b4def2f2b3a7019b2c5f859682e2
+--- /dev/null
++++ b/apps/app/src/components/thread/timeline/QuestionAnswerCard.tsx
+@@ -0,0 +1,150 @@
++import { useMemo, useState } from "react";
++import type { TimelineAnsweredQuestionViewWorkRow } from "@bb/client-core";
++import { Icon } from "@bb/shared-ui/icon";
++import { cn } from "@bb/shared-ui/lib/utils";
++import {
++  extractQuestionAnswerItems,
++  QuestionAnswerList,
++  type QuestionAnswerItem,
++} from "./QuestionWorkRowBody.js";
++import { PresentationDetail } from "./PresentationWorkRowBodies.js";
++import {
++  timelineRowHorizontalPaddingClassName,
++  type TimelineRowHorizontalPadding,
++} from "./TimelineRowHeader.js";
++
++interface QuestionAnswerCardProps {
++  row: TimelineAnsweredQuestionViewWorkRow;
++  horizontalPadding: TimelineRowHorizontalPadding;
++  forceExpanded?: boolean;
++}
++
++function questionCountLabel(count: number): string {
++  return count === 1 ? "1 question" : `${count} questions`;
++}
++
++function expandedSummaryText(
++  items: readonly QuestionAnswerItem[] | null,
++  fallbackTitle: string | null,
++): string | null {
++  if (items === null || items.length === 0) {
++    return fallbackTitle;
++  }
++  if (items.length === 1) {
++    return items[0]?.header ?? null;
++  }
++  return questionCountLabel(items.length);
++}
++
++function collapsedSummaryText(
++  items: readonly QuestionAnswerItem[] | null,
++  fallbackTitle: string | null,
++): string | null {
++  if (items === null || items.length === 0) {
++    return fallbackTitle;
++  }
++  if (items.length === 1) {
++    const first = items[0]!;
++    return first.answerText !== null
++      ? `${first.prompt} — ${first.answerText}`
++      : first.prompt;
++  }
++  const answers = items
++    .map((item) => item.answerText)
++    .filter((value): value is string => value !== null);
++  if (answers.length === 0) {
++    return questionCountLabel(items.length);
++  }
++  return `${questionCountLabel(items.length)} — ${answers.join(" · ")}`;
++}
++
++function fallbackTitleForRow(
++  row: TimelineAnsweredQuestionViewWorkRow,
++): string | null {
++  if (row.workKind !== "form") {
++    return null;
++  }
++  const title = row.presentation.title?.trim();
++  if (title && title.length > 0) {
++    return title;
++  }
++  const raw = row.title.trim();
++  return raw.length > 0 ? raw : null;
++}
++
++export function QuestionAnswerCard({
++  row,
++  horizontalPadding,
++  forceExpanded = false,
++}: QuestionAnswerCardProps) {
++  const [expanded, setExpanded] = useState(true);
++  const isExpanded = forceExpanded || expanded;
++  const items = useMemo(() => extractQuestionAnswerItems(row), [row]);
++  const isResolving =
++    row.workKind === "question" && row.lifecycle === "resolving";
++  const fallbackTitle = fallbackTitleForRow(row);
++  const summary = isExpanded
++    ? expandedSummaryText(items, fallbackTitle)
++    : collapsedSummaryText(items, fallbackTitle);
++  const statusLabel = isResolving
++    ? items !== null && items.length > 1
++      ? "Delivering answers"
++      : "Delivering answer"
++    : "Answered";
++
++  return (
++    <div className={timelineRowHorizontalPaddingClassName(horizontalPadding)}>
++      <div
++        data-testid="question-answer-card"
++        className="overflow-hidden rounded-lg border border-border-seam bg-surface-recessed"
++      >
++        <button
++          type="button"
++          aria-expanded={isExpanded}
++          onClick={() => setExpanded((current) => !current)}
++          className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
++        >
++          <Icon
++            name="MessageQuestion"
++            className="size-3.5 shrink-0 text-muted-foreground"
++            aria-hidden
++          />
++          <span className="flex min-w-0 flex-1 items-center gap-1.5">
++            <span
++              className={cn(
++                "shrink-0 font-medium",
++                isResolving
++                  ? "animate-shine text-muted-foreground"
++                  : "text-foreground",
++              )}
++            >
++              {statusLabel}
++            </span>
++            {summary !== null ? (
++              <span className="min-w-0 truncate text-muted-foreground">
++                · {summary}
++              </span>
++            ) : null}
++          </span>
++          <Icon
++            name="ChevronRight"
++            className={cn(
++              "size-3.5 shrink-0 text-subtle-foreground transition-transform duration-200",
++              isExpanded && "rotate-90",
++            )}
++            aria-hidden
++          />
++        </button>
++        {isExpanded ? (
++          <div className="border-t border-border-hairline px-3 py-2.5">
++            {items !== null && items.length > 0 ? (
++              <QuestionAnswerList items={items} />
++            ) : row.workKind === "form" ? (
++              <PresentationDetail presentation={row.presentation} />
++            ) : null}
++          </div>
++        ) : null}
++      </div>
++    </div>
++  );
++}
+diff --git a/apps/app/src/components/thread/timeline/QuestionWorkRowBody.tsx b/apps/app/src/components/thread/timeline/QuestionWorkRowBody.tsx
+index c9cef7cb11e65cb60384ec033d5fa4148aa09a46..b5c9d107b9c652b1bd9d06fa071717f2474a3e8b 100644
+--- a/apps/app/src/components/thread/timeline/QuestionWorkRowBody.tsx
++++ b/apps/app/src/components/thread/timeline/QuestionWorkRowBody.tsx
+@@ -1,59 +1,185 @@
++import { z } from "zod";
+ import type {
+-  PendingInteractionUserAnswer,
+-  PendingInteractionUserQuestionQuestion,
+-} from "@bb/domain";
+-import type { TimelineQuestionViewWorkRow } from "@bb/thread-view";
++  TimelineFormViewWorkRow,
++  TimelineQuestionViewWorkRow,
++} from "@bb/thread-view";
+ import { formatPendingInteractionUserQuestionOptionLabel } from "@bb/core-ui";
++import { PresentationDetail } from "./PresentationWorkRowBodies.js";
+ 
+-interface QuestionWorkRowBodyProps {
+-  row: TimelineQuestionViewWorkRow;
++export interface QuestionAnswerItem {
++  key: string;
++  header: string | null;
++  prompt: string;
++  answerText: string | null;
++  notes: string | null;
+ }
+ 
+-interface AnsweredQuestionRowProps {
+-  question: PendingInteractionUserQuestionQuestion;
+-  answer: PendingInteractionUserAnswer | null;
++const askUserQuestionPayloadSchema = z.object({
++  questions: z.array(
++    z.object({
++      question: z.string(),
++      header: z.string().optional(),
++    }),
++  ),
++  answers: z.record(z.string(), z.string()),
++  annotations: z
++    .record(
++      z.string(),
++      z.object({
++        notes: z.string().optional(),
++      }),
++    )
++    .optional(),
++});
++
++function nonEmptyTrimmed(value: string | undefined | null): string | null {
++  if (value === undefined || value === null) {
++    return null;
++  }
++  const trimmed = value.trim();
++  return trimmed.length > 0 ? trimmed : null;
+ }
+ 
+-export function QuestionWorkRowBody({ row }: QuestionWorkRowBodyProps) {
+-  if (row.lifecycle !== "answered" && row.lifecycle !== "resolving") {
++function stripTrailingNotes(
++  rawAnswer: string,
++  notes: string | null,
++): string | null {
++  if (notes === null) {
++    return rawAnswer;
++  }
++  const suffix = `; ${notes}`;
++  if (rawAnswer.endsWith(suffix)) {
++    return nonEmptyTrimmed(rawAnswer.slice(0, -suffix.length));
++  }
++  return rawAnswer;
++}
++
++export function extractNativeQuestionAnswerItems(
++  row: TimelineQuestionViewWorkRow,
++): QuestionAnswerItem[] {
++  return row.questions.map((question) => {
++    const answer = row.answers?.[question.id] ?? null;
++    const selectedLabels =
++      answer?.selected.map((value) =>
++        formatPendingInteractionUserQuestionOptionLabel({ question, value }),
++      ) ?? [];
++    const freeText = nonEmptyTrimmed(answer?.freeText);
++    const answerText =
++      selectedLabels.length > 0 ? selectedLabels.join(", ") : freeText;
++    const notes = selectedLabels.length > 0 ? freeText : null;
++    return {
++      key: question.id,
++      header: nonEmptyTrimmed(question.shortLabel),
++      prompt: question.prompt,
++      answerText,
++      notes,
++    };
++  });
++}
++
++export function extractAskUserQuestionAnswerItems(
++  row: TimelineFormViewWorkRow,
++): QuestionAnswerItem[] | null {
++  if (row.payload === null) {
+     return null;
+   }
+-  return (
+-    <div className="space-y-3 text-xs leading-snug">
+-      {row.questions.map((question) => (
+-        <AnsweredQuestionRow
+-          key={question.id}
+-          question={question}
+-          answer={row.answers?.[question.id] ?? null}
+-        />
+-      ))}
+-    </div>
+-  );
++  const parsed = askUserQuestionPayloadSchema.safeParse(row.payload);
++  if (!parsed.success || parsed.data.questions.length === 0) {
++    return null;
++  }
++  return parsed.data.questions.map((question, index) => {
++    const rawAnswer = nonEmptyTrimmed(parsed.data.answers[question.question]);
++    const notes = nonEmptyTrimmed(
++      parsed.data.annotations?.[question.question]?.notes,
++    );
++    const answerText =
++      rawAnswer !== null ? stripTrailingNotes(rawAnswer, notes) : null;
++    return {
++      key: `q-${index}:${question.question}`,
++      header: nonEmptyTrimmed(question.header),
++      prompt: question.question,
++      answerText,
++      notes,
++    };
++  });
++}
++
++export function extractQuestionAnswerItems(
++  row: TimelineQuestionViewWorkRow | TimelineFormViewWorkRow,
++): QuestionAnswerItem[] | null {
++  if (row.workKind === "question") {
++    return extractNativeQuestionAnswerItems(row);
++  }
++  return extractAskUserQuestionAnswerItems(row);
+ }
+ 
+-function AnsweredQuestionRow({ question, answer }: AnsweredQuestionRowProps) {
+-  const selectedLabels =
+-    answer?.selected.map((value) =>
+-      formatPendingInteractionUserQuestionOptionLabel({ question, value }),
+-    ) ?? [];
+-  const freeText = answer?.freeText ?? null;
+-  const hasContent = selectedLabels.length > 0 || freeText !== null;
++interface QuestionAnswerListProps {
++  items: readonly QuestionAnswerItem[];
++}
+ 
++export function QuestionAnswerList({ items }: QuestionAnswerListProps) {
+   return (
+-    <div>
+-      <div className="text-subtle-foreground">{question.prompt}</div>
+-      {hasContent ? (
+-        <div className="mt-0.5 text-foreground">
+-          {selectedLabels.length > 0 ? (
+-            <div>{selectedLabels.join(", ")}</div>
++    <div className="divide-y divide-border-hairline">
++      {items.map((item, index) => (
++        <div
++          key={item.key}
++          className={index === 0 ? "pb-2.5 last:pb-0" : "py-2.5 last:pb-0"}
++        >
++          {item.header !== null && item.header !== item.prompt ? (
++            <div className="mb-0.5 text-2xs font-medium text-subtle-foreground">
++              {item.header}
++            </div>
+           ) : null}
+-          {freeText ? (
+-            <div className="whitespace-pre-wrap">{freeText}</div>
++          <div className="text-xs leading-snug text-muted-foreground">
++            {item.prompt}
++          </div>
++          {item.answerText !== null ? (
++            <div className="mt-1 flex items-start gap-1.5 text-sm leading-snug text-foreground">
++              <span
++                aria-hidden="true"
++                className="shrink-0 select-none text-subtle-foreground"
++              >
++                →
++              </span>
++              <div className="min-w-0 flex-1 whitespace-pre-wrap break-words font-medium">
++                {item.answerText}
++              </div>
++            </div>
++          ) : item.notes === null ? (
++            <div className="mt-1 text-xs text-subtle-foreground">No answer</div>
++          ) : null}
++          {item.notes !== null ? (
++            <div className="mt-1 pl-4 text-xs leading-snug whitespace-pre-wrap break-words text-muted-foreground">
++              {item.notes}
++            </div>
+           ) : null}
+         </div>
+-      ) : (
+-        <div className="mt-0.5 text-subtle-foreground">No answer</div>
+-      )}
++      ))}
+     </div>
+   );
+ }
++
++interface QuestionWorkRowBodyProps {
++  row: TimelineQuestionViewWorkRow;
++}
++
++export function QuestionWorkRowBody({ row }: QuestionWorkRowBodyProps) {
++  if (row.lifecycle !== "answered" && row.lifecycle !== "resolving") {
++    return null;
++  }
++  return <QuestionAnswerList items={extractNativeQuestionAnswerItems(row)} />;
++}
++
++interface AskUserQuestionWorkRowBodyProps {
++  row: TimelineFormViewWorkRow;
++}
++
++export function AskUserQuestionWorkRowBody({
++  row,
++}: AskUserQuestionWorkRowBodyProps) {
++  const items = extractAskUserQuestionAnswerItems(row);
++  if (items !== null) {
++    return <QuestionAnswerList items={items} />;
++  }
++  return <PresentationDetail presentation={row.presentation} />;
++}
+diff --git a/apps/app/src/components/thread/timeline/ThreadTimelineRows.dim.test.ts b/apps/app/src/components/thread/timeline/ThreadTimelineRows.dim.test.ts
+index 124c1b003d7a57b69d03a13e680f9b2e68d81d0c..2eb6eeba9bf20ef169e2ad2df923611c6d8469c8 100644
+--- a/apps/app/src/components/thread/timeline/ThreadTimelineRows.dim.test.ts
++++ b/apps/app/src/components/thread/timeline/ThreadTimelineRows.dim.test.ts
+@@ -1,7 +1,11 @@
+ import type { ThreadTimelineViewRow } from "@bb/thread-view";
+ import { buildTimelineViewRows } from "@bb/thread-view";
+ import { describe, expect, it } from "vitest";
+-import { commandRow } from "@/test/fixtures/thread-timeline-rows";
++import {
++  commandRow,
++  formRow,
++  questionRow,
++} from "@/test/fixtures/thread-timeline-rows";
+ import {
+   PAST_ROW_DIM_CLASS_NAME,
+   pastRowDimClassName,
+@@ -42,4 +46,38 @@ describe("pastRowDimClassName", () => {
+       }),
+     ).toBe(PAST_ROW_DIM_CLASS_NAME);
+   });
++  it("keeps answered native questions and submitted ask-user-question forms at full strength while dimming other forms", () => {
++    const inactiveScope = {
++      activeLatestBundleId: null,
++      scopeActive: false,
++    } as const;
++    const answeredNative = viewRow([
++      questionRow({
++        lifecycle: "answered",
++        status: "completed",
++        answers: { "question-1": { selected: ["simple"] } },
++      }),
++    ]);
++    expect(
++      pastRowDimClassName({ ...inactiveScope, row: answeredNative }),
++    ).toBeUndefined();
++
++    const submittedAskForm = viewRow([formRow()]);
++    expect(
++      pastRowDimClassName({ ...inactiveScope, row: submittedAskForm }),
++    ).toBeUndefined();
++
++    const secretsForm = viewRow([
++      formRow({
++        id: "form-secrets",
++        pluginId: "secrets",
++        rendererId: "secret-request",
++        title: "Add secrets",
++        payload: null,
++      }),
++    ]);
++    expect(pastRowDimClassName({ ...inactiveScope, row: secretsForm })).toBe(
++      PAST_ROW_DIM_CLASS_NAME,
++    );
++  });
+ });
+diff --git a/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx b/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx
+index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af422fc048 100644
+--- a/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx
++++ b/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx
+@@ -50,9 +50,11 @@ import { cn } from "@bb/shared-ui/lib/utils";
+ import {
+   collectTimelineAutoExpansionRowIds,
+   deferredTimelineContentItemId,
++  isAnsweredQuestionRow,
+   isNonExpandableSummary,
+   isRowExpandable,
+   resolveDeferredTimelineContent,
++  type TimelineAnsweredQuestionViewWorkRow,
+ } from "@bb/client-core";
+ import { isRunningThreadRuntimeDisplayStatus } from "@bb/client-core";
+ import type {
+@@ -98,6 +100,7 @@ import {
+ } from "./TimelineTitleView.js";
+ import { WorkRowBody } from "./TimelineRowDetails.js";
+ import { ToolCallDetailBlock } from "./ToolCallDetailBlock.js";
++import { QuestionAnswerCard } from "./QuestionAnswerCard.js";
+ import { TimelineDetailScroll } from "./TimelineDetailScroll.js";
+ import { Button } from "@bb/shared-ui/button";
+ import { Icon, type IconName } from "@bb/shared-ui/icon";
+@@ -1513,6 +1516,9 @@ export function pastRowDimClassName({
+       if (isWarningRow(row)) return undefined;
+       return row.status === "completed" ? PAST_ROW_DIM_CLASS_NAME : undefined;
+     case "work":
++      if (isAnsweredQuestionRow(row)) {
++        return undefined;
++      }
+       return row.status === "completed" || row.status === "error"
+         ? PAST_ROW_DIM_CLASS_NAME
+         : undefined;
+@@ -1645,6 +1651,23 @@ function SentThreadMessageRow({
+   );
+ }
+ 
++function QuestionAnswerCardRow({
++  horizontalPadding,
++  row,
++}: {
++  horizontalPadding: TimelineRowHorizontalPadding;
++  row: TimelineAnsweredQuestionViewWorkRow;
++}) {
++  const searchExpandedRowIds = useContext(TimelineSearchExpansionContext);
++  return (
++    <QuestionAnswerCard
++      row={row}
++      horizontalPadding={horizontalPadding}
++      forceExpanded={searchExpandedRowIds.has(row.id)}
++    />
++  );
++}
++
+ function TimelineRowView({
+   activeLatestBundleId,
+   compactActivityIntents,
+@@ -1724,6 +1747,12 @@ function TimelineRowView({
+     );
+   }
+ 
++  if (pluginRendererSlot === null && isAnsweredQuestionRow(row)) {
++    return (
++      <QuestionAnswerCardRow row={row} horizontalPadding={horizontalPadding} />
++    );
++  }
++
+   if (!isRowExpandable(row) && pluginRendererSlot === null) {
+     const staticLeadingIcon = leadingIconForRow(row);
+     const staticLeadingIconStyle = leadingIconStyleForRow(row);
+@@ -2154,6 +2183,9 @@ function estimateTimelineWindowedRowHeight(
+   row: ThreadTimelineViewRow,
+   spacing: TimelineRowsListSpacing,
+ ): number {
++  if (isAnsweredQuestionRow(row)) {
++    return 120;
++  }
+   if (row.kind !== "conversation") {
+     return spacing === "top-level" ? 20 : spacing === "bundle" ? 24 : 28;
+   }
+diff --git a/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx b/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx
+index 731fef2326547e28c9a1f7f4e201929d35329c6a..442b8db251f47d696202a1f7e4fbf1b1dc84c65c 100644
+--- a/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx
++++ b/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx
+@@ -13,7 +13,10 @@ import { LazyTerminalOutputBlock } from "./LazyTerminalOutputBlock.js";
+ import { TimelineDetailScroll } from "./TimelineDetailScroll.js";
+ import { LazyTimelineFileDiffBlock } from "./LazyTimelineFileDiffBlock.js";
+ import { ToolCallDetailBlock } from "./ToolCallDetailBlock.js";
+-import { QuestionWorkRowBody } from "./QuestionWorkRowBody.js";
++import {
++  AskUserQuestionWorkRowBody,
++  QuestionWorkRowBody,
++} from "./QuestionWorkRowBody.js";
+ import { WorkflowWorkRowBody } from "./WorkflowWorkRowBody.js";
+ import {
+   PlanStepsWorkRowBody,
+@@ -266,6 +269,13 @@ export function WorkRowBody({
+     case "question":
+       return <QuestionWorkRowBody row={row} />;
+     case "form":
++      if (
++        row.pluginId === "ask-user-question" &&
++        row.rendererId === "ask-user-question" &&
++        row.lifecycle === "submitted"
++      ) {
++        return <AskUserQuestionWorkRowBody row={row} />;
++      }
+       return <PresentationDetail presentation={row.presentation} />;
+     case "workflow":
+       return (
+diff --git a/apps/app/src/test/fixtures/thread-timeline-rows.ts b/apps/app/src/test/fixtures/thread-timeline-rows.ts
+index 637afab498d39ce44b97416eacdf2cc687f8c0ac..4c135390896ec21cca53c217e8f58c1166bb45db 100644
+--- a/apps/app/src/test/fixtures/thread-timeline-rows.ts
++++ b/apps/app/src/test/fixtures/thread-timeline-rows.ts
+@@ -15,6 +15,7 @@ import type {
+   TimelineFileChange,
+   TimelineFileChangeWorkRow,
+   TimelineFileReadWorkRow,
++  TimelineFormWorkRow,
+   TimelineImageViewWorkRow,
+   TimelineParentChange,
+   TimelineNonOperationSystemRow,
+@@ -268,6 +269,23 @@ interface QuestionRowArgs extends RowBaseOverrideArgs {
+   turnId?: string | null;
+ }
+ 
++interface FormRowArgs extends RowBaseOverrideArgs {
++  id?: string;
++  interactionId?: string;
++  lifecycle?: TimelineFormWorkRow["lifecycle"];
++  payload?: JsonValue;
++  pluginId?: string;
++  presentation?: TimelineRowPresentation;
++  rendererId?: string;
++  seq?: number;
++  sourceSeqEnd?: number;
++  sourceSeqStart?: number;
++  status?: TimelineRowStatus;
++  statusReason?: string | null;
++  title?: string;
++  turnId?: string | null;
++}
++
+ type PermissionGrantApprovalLifecycle = Extract<
+   TimelineApprovalWorkRow,
+   { approvalKind: "permission-grant" }
+@@ -1161,6 +1179,77 @@ export function questionRow({
+   };
+ }
+ 
++export function formRow({
++  createdAt,
++  id = "form-1",
++  interactionId = "form-interaction-1",
++  lifecycle = "submitted",
++  payload = {
++    questions: [
++      {
++        question: "Which path should I take?",
++        header: "Path",
++        options: [
++          { label: "Simple", description: "Fast change" },
++          { label: "Complete", description: "Full rewrite" },
++        ],
++        multiSelect: false,
++      },
++    ],
++    answers: {
++      "Which path should I take?": "Simple",
++    },
++  },
++  pluginId = "ask-user-question",
++  presentation = {
++    label: { pending: "Asking a question", completed: "Asked" },
++    icon: { glyph: "MessageQuestion" },
++    title: "Answered Which path should I take? — Simple",
++    detail: "- Which path should I take? — Simple",
++  },
++  rendererId = "ask-user-question",
++  seq,
++  sourceSeqEnd,
++  sourceSeqStart,
++  startedAt,
++  status,
++  statusReason = null,
++  threadId,
++  title = "Path",
++  turnId = null,
++}: FormRowArgs = {}): TimelineFormWorkRow {
++  const resolvedStatus =
++    status ??
++    (lifecycle === "pending"
++      ? "pending"
++      : lifecycle === "cancelled"
++        ? "interrupted"
++        : "completed");
++  return {
++    ...baseRow({
++      createdAt,
++      id,
++      seq,
++      sourceSeqEnd,
++      sourceSeqStart,
++      startedAt,
++      threadId,
++      turnId,
++    }),
++    kind: "work",
++    workKind: "form",
++    status: resolvedStatus,
++    interactionId,
++    lifecycle,
++    pluginId,
++    rendererId,
++    title,
++    statusReason,
++    presentation,
++    payload,
++  };
++}
++
+ export function systemRow(
+   args: NonOperationSystemRowArgs,
+ ): TimelineNonOperationSystemRow;
+diff --git a/packages/client-core/src/timeline/timeline-auto-expand.ts b/packages/client-core/src/timeline/timeline-auto-expand.ts
+index 0a59c397fa5e9cd1d8237b5f495faca6b56bc2fa..96406ca5e2af2673a512b3079fc90edcf6a0aa9e 100644
+--- a/packages/client-core/src/timeline/timeline-auto-expand.ts
++++ b/packages/client-core/src/timeline/timeline-auto-expand.ts
+@@ -3,6 +3,8 @@ import {
+   findTimelineFrontierRow,
+   hasTimelineExplorationIntent,
+   type ThreadTimelineViewRow,
++  type TimelineFormViewWorkRow,
++  type TimelineQuestionViewWorkRow,
+   type TimelineViewWorkRow,
+   type TimelineWorkSummaryChild,
+ } from "@bb/thread-view";
+@@ -22,6 +24,29 @@ export interface TimelineAutoExpansionRowIds {
+   terminalFrontierRowIds: ReadonlySet<string>;
+ }
+ 
++export type TimelineAnsweredQuestionViewWorkRow =
++  | TimelineQuestionViewWorkRow
++  | TimelineFormViewWorkRow;
++
++export function isAnsweredQuestionRow(
++  row: ThreadTimelineViewRow,
++): row is TimelineAnsweredQuestionViewWorkRow {
++  if (row.kind !== "work") {
++    return false;
++  }
++  if (row.workKind === "question") {
++    return row.lifecycle === "answered" || row.lifecycle === "resolving";
++  }
++  if (row.workKind === "form") {
++    return (
++      row.pluginId === "ask-user-question" &&
++      row.rendererId === "ask-user-question" &&
++      row.lifecycle === "submitted"
++    );
++  }
++  return false;
++}
++
+ function isWorkRowExpandable(row: TimelineViewWorkRow): boolean {
+   switch (row.workKind) {
+     case "web-search":
+@@ -36,8 +61,12 @@ function isWorkRowExpandable(row: TimelineViewWorkRow): boolean {
+       return row.lifecycle === "answered" || row.lifecycle === "resolving";
+     case "form":
+       return (
+-        row.presentation.detail !== undefined &&
+-        row.presentation.detail.trim().length > 0
++        (row.pluginId === "ask-user-question" &&
++          row.rendererId === "ask-user-question" &&
++          row.lifecycle === "submitted" &&
++          row.payload !== null) ||
++        (row.presentation.detail !== undefined &&
++          row.presentation.detail.trim().length > 0)
+       );
+     case "command":
+       return !hasTimelineExplorationIntent(row);
+diff --git a/packages/client-core/test/timeline-auto-expand.test.ts b/packages/client-core/test/timeline-auto-expand.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9992455fbd3da62b99e58e31a66087ed434b96ae
+--- /dev/null
++++ b/packages/client-core/test/timeline-auto-expand.test.ts
+@@ -0,0 +1,134 @@
++import { describe, expect, it } from "vitest";
++import type {
++  TimelineFormViewWorkRow,
++  TimelineQuestionViewWorkRow,
++} from "@bb/thread-view";
++import {
++  isAnsweredQuestionRow,
++  isRowExpandable,
++} from "../src/timeline/timeline-auto-expand.js";
++
++function questionViewRow(
++  lifecycle: TimelineQuestionViewWorkRow["lifecycle"],
++): TimelineQuestionViewWorkRow {
++  return {
++    id: `question-${lifecycle}`,
++    threadId: "thr_1",
++    turnId: "turn_1",
++    sourceSeqStart: 1,
++    sourceSeqEnd: 1,
++    startedAt: 1,
++    createdAt: 1,
++    kind: "work",
++    workKind: "question",
++    status: lifecycle === "answered" ? "completed" : "pending",
++    interactionId: "pi_1",
++    lifecycle,
++    questions: [
++      {
++        id: "q1",
++        prompt: "Which approach?",
++        shortLabel: "Approach",
++        multiSelect: false,
++        options: [{ value: "a", label: "Option A" }],
++        allowFreeText: true,
++        required: true,
++      },
++    ],
++    answers:
++      lifecycle === "answered" || lifecycle === "resolving"
++        ? { q1: { selected: ["a"] } }
++        : null,
++    statusReason: null,
++  };
++}
++
++function formViewRow(
++  overrides: Partial<TimelineFormViewWorkRow> = {},
++): TimelineFormViewWorkRow {
++  return {
++    id: "form-1",
++    threadId: "thr_1",
++    turnId: null,
++    sourceSeqStart: 1,
++    sourceSeqEnd: 1,
++    startedAt: 1,
++    createdAt: 1,
++    kind: "work",
++    workKind: "form",
++    status: "completed",
++    interactionId: "pint_1",
++    lifecycle: "submitted",
++    pluginId: "ask-user-question",
++    rendererId: "ask-user-question",
++    title: "Approach",
++    statusReason: null,
++    presentation: {
++      label: { pending: "Asking a question", completed: "Asked" },
++      icon: { glyph: "MessageQuestion" },
++      title: "Answered Which approach? — Option A",
++      detail: "- Which approach? — Option A",
++    },
++    payload: {
++      questions: [{ question: "Which approach?", header: "Approach" }],
++      answers: { "Which approach?": "Option A" },
++    },
++    ...overrides,
++  };
++}
++
++describe("isAnsweredQuestionRow", () => {
++  it("matches answered and resolving native user questions", () => {
++    expect(isAnsweredQuestionRow(questionViewRow("answered"))).toBe(true);
++    expect(isAnsweredQuestionRow(questionViewRow("resolving"))).toBe(true);
++    expect(isAnsweredQuestionRow(questionViewRow("pending"))).toBe(false);
++    expect(isAnsweredQuestionRow(questionViewRow("interrupted"))).toBe(false);
++  });
++
++  it("matches submitted ask-user-question forms only", () => {
++    expect(isAnsweredQuestionRow(formViewRow())).toBe(true);
++    expect(
++      isAnsweredQuestionRow(
++        formViewRow({ lifecycle: "pending", status: "pending" }),
++      ),
++    ).toBe(false);
++    expect(
++      isAnsweredQuestionRow(
++        formViewRow({ lifecycle: "cancelled", status: "interrupted" }),
++      ),
++    ).toBe(false);
++    expect(
++      isAnsweredQuestionRow(
++        formViewRow({ pluginId: "secrets", rendererId: "secret-request" }),
++      ),
++    ).toBe(false);
++  });
++});
++
++describe("isRowExpandable for question forms", () => {
++  it("allows expanding a submitted ask-user-question form with payload even without presentation detail", () => {
++    const row = formViewRow({
++      presentation: {
++        label: { pending: "Asking a question", completed: "Asked" },
++        icon: { glyph: "MessageQuestion" },
++      },
++    });
++    expect(isRowExpandable(row)).toBe(true);
++  });
++
++  it("keeps pending or payloadless forms without detail non-expandable", () => {
++    expect(
++      isRowExpandable(
++        formViewRow({
++          lifecycle: "pending",
++          status: "pending",
++          presentation: {
++            label: { pending: "Asking a question", completed: "Asked" },
++            icon: { glyph: "MessageQuestion" },
++          },
++          payload: null,
++        }),
++      ),
++    ).toBe(false);
++  });
++});
+diff --git a/packages/thread-view/src/completed-turn-grouping.ts b/packages/thread-view/src/completed-turn-grouping.ts
+index 54fe292e8b6bec847d0520ab2df9beda0488bfad..fd8583c4ff96e637babf01fe8e5725a4aee17a49 100644
+--- a/packages/thread-view/src/completed-turn-grouping.ts
++++ b/packages/thread-view/src/completed-turn-grouping.ts
+@@ -6,6 +6,7 @@ import { getProjectionSummaryCount } from "./apply-turn-message-detail.js";
+ import { getMessageStartedAt } from "./format-helpers.js";
+ import {
+   findLastTerminalTimelineMessage,
++  isAnsweredQuestionMessage,
+   isSingletonContextManagementOperation,
+   isTimelineUngroupableMessage,
+ } from "./timeline-message-helpers.js";
+@@ -306,7 +307,8 @@ function groupCompletedTurnSummaryMessages(
+     }
+     if (isTimelineUngroupableMessage(message)) {
+       flushGroupedMessages(
+-        message.kind === "user" && message.initiator === "user",
++        (message.kind === "user" && message.initiator === "user") ||
++          isAnsweredQuestionMessage(message),
+       );
+       items.push({
+         kind: "ungrouped-message",
+diff --git a/packages/thread-view/src/index.ts b/packages/thread-view/src/index.ts
+index d3109b86bb6540532b0cf2c2aaa918534159e23c..d3748ccd96a2f3ba0b63dd9a36269af1f74d08a8 100644
+--- a/packages/thread-view/src/index.ts
++++ b/packages/thread-view/src/index.ts
+@@ -68,6 +68,7 @@ export {
+ export type {
+   BuildTimelineViewRowsOptions,
+   ThreadTimelineViewRow,
++  TimelineFormViewWorkRow,
+   TimelineQuestionViewWorkRow,
+   TimelineViewDelegationWorkRow,
+   TimelineViewTurnRow,
+diff --git a/packages/thread-view/src/timeline-message-helpers.ts b/packages/thread-view/src/timeline-message-helpers.ts
+index b5646831abbcc8fbd65b804c079fac29aac2f65f..1502f8ac4705f6da72d5bfcdfc98a556e54fa5f5 100644
+--- a/packages/thread-view/src/timeline-message-helpers.ts
++++ b/packages/thread-view/src/timeline-message-helpers.ts
+@@ -17,6 +17,24 @@ function isTimelineSummaryGroupableSteerMessage(
+   );
+ }
+ 
++export function isAnsweredQuestionMessage(
++  message: EventProjectionMessage,
++): boolean {
++  if (message.kind === "user-question-lifecycle") {
++    return (
++      message.lifecycle === "answered" || message.lifecycle === "resolving"
++    );
++  }
++  if (message.kind === "plugin-form-lifecycle") {
++    return (
++      message.pluginId === "ask-user-question" &&
++      message.rendererId === "ask-user-question" &&
++      message.lifecycle === "submitted"
++    );
++  }
++  return false;
++}
++
+ export function isTimelineUngroupableMessage(
+   message: EventProjectionMessage,
+ ): boolean {
+@@ -29,6 +47,9 @@ export function isTimelineUngroupableMessage(
+   if (message.kind === "command") {
+     return parseSentThreadMessage(message) !== null;
+   }
++  if (isAnsweredQuestionMessage(message)) {
++    return true;
++  }
+   return false;
+ }
+ 
+diff --git a/packages/thread-view/src/timeline-view.ts b/packages/thread-view/src/timeline-view.ts
+index b80db46cb1ca5f18efab39aec7eaf2083bd99224..218c26b3ac206e0b3f757d86a332b3f180fbfd38 100644
+--- a/packages/thread-view/src/timeline-view.ts
++++ b/packages/thread-view/src/timeline-view.ts
+@@ -45,6 +45,10 @@ export type TimelineQuestionViewWorkRow = Extract<
+   TimelineViewWorkRow,
+   { workKind: "question" }
+ >;
++export type TimelineFormViewWorkRow = Extract<
++  TimelineViewWorkRow,
++  { workKind: "form" }
++>;
+ export type TimelineViewWorkflowWorkRow = Extract<
+   TimelineViewWorkRow,
+   { workKind: "workflow" }
+@@ -753,6 +757,7 @@ function isSummarizableActivity(
+     row.kind === "work" &&
+     row.workKind !== "approval" &&
+     row.workKind !== "question" &&
++    row.workKind !== "form" &&
+     row.workKind !== "workflow" &&
+     (row.workKind !== "command" || parseSentThreadMessage(row) === null)
+   );
+diff --git a/packages/thread-view/test/completed-turn-grouping.test.ts b/packages/thread-view/test/completed-turn-grouping.test.ts
+index d0a1465de65046e7d993727f1fab9479daf6dadc..08d8d76e9d219c2c6167be818fec22099d68f972 100644
+--- a/packages/thread-view/test/completed-turn-grouping.test.ts
++++ b/packages/thread-view/test/completed-turn-grouping.test.ts
+@@ -7,9 +7,11 @@ import type {
+   EventProjectionCommandMessage,
+   EventProjectionMessage,
+   EventProjectionOperationMessage,
++  EventProjectionPluginFormLifecycleMessage,
+   EventProjectionTurnRequest,
+   EventProjectionTurn,
+   EventProjectionUserMessage,
++  EventProjectionUserQuestionLifecycleMessage,
+ } from "../src/event-projection-types.js";
+ 
+ interface MessageBaseArgs {
+@@ -333,4 +335,118 @@ describe("groupCompletedTurnMessages", () => {
+       "trailing",
+     ]);
+   });
++
++  it("keeps answered native questions and submitted ask-user-question forms out of completed turn summaries", () => {
++    const before = commandMessage({ id: "before", seq: 1 });
++    const assistantBefore = assistantMessage({ id: "assistant-before", seq: 2 });
++    const answeredQuestion: EventProjectionUserQuestionLifecycleMessage = {
++      ...messageBase({ id: "question-1", seq: 3 }),
++      kind: "user-question-lifecycle",
++      interactionId: "pi-question-1",
++      lifecycle: "answered",
++      status: "completed",
++      questions: [
++        {
++          id: "q1",
++          prompt: "Which strategy?",
++          shortLabel: "Strategy",
++          multiSelect: false,
++          options: [{ value: "inline", label: "Inline" }],
++          allowFreeText: true,
++          required: true,
++        },
++      ],
++      answers: { q1: { selected: ["inline"] } },
++      statusReason: null,
++    };
++    const submittedAskForm: EventProjectionPluginFormLifecycleMessage = {
++      ...messageBase({ id: "form-ask", seq: 4 }),
++      kind: "plugin-form-lifecycle",
++      interactionId: "pint-ask-1",
++      lifecycle: "submitted",
++      status: "completed",
++      pluginId: "ask-user-question",
++      rendererId: "ask-user-question",
++      title: "Strategy",
++      statusReason: null,
++      presentation: {
++        label: { pending: "Asking a question", completed: "Asked" },
++        icon: { glyph: "MessageQuestion" },
++        title: "Answered Which strategy? — Inline",
++        detail: "- Which strategy? — Inline",
++      },
++      payload: {
++        questions: [{ question: "Which strategy?", header: "Strategy" }],
++        answers: { "Which strategy?": "Inline" },
++      },
++    };
++    const after = commandMessage({ id: "after", seq: 5 });
++    const terminal = assistantMessage({ id: "terminal", seq: 6 });
++
++    const groups = groupCompletedTurnMessages(
++      completedTurn(
++        [
++          before,
++          assistantBefore,
++          answeredQuestion,
++          submittedAskForm,
++          after,
++          terminal,
++        ],
++        terminal,
++      ),
++    );
++
++    expect(summarySourceMessageIds(groups)).toEqual([["before"], ["after"]]);
++    expect(groups.summaryItems).toContainEqual({
++      kind: "ungrouped-message",
++      message: assistantBefore,
++    });
++    expect(groups.summaryItems).toContainEqual({
++      kind: "ungrouped-message",
++      message: answeredQuestion,
++    });
++    expect(groups.summaryItems).toContainEqual({
++      kind: "ungrouped-message",
++      message: submittedAskForm,
++    });
++  });
++
++  it("keeps non-question plugin forms and interrupted questions inside completed turn summaries", () => {
++    const secretsForm: EventProjectionPluginFormLifecycleMessage = {
++      ...messageBase({ id: "form-secrets", seq: 1 }),
++      kind: "plugin-form-lifecycle",
++      interactionId: "pint-secrets-1",
++      lifecycle: "submitted",
++      status: "completed",
++      pluginId: "secrets",
++      rendererId: "secret-request",
++      title: "Add secrets",
++      statusReason: null,
++      presentation: {
++        label: { pending: "Adding secrets", completed: "Added secrets" },
++        icon: { glyph: "Lock" },
++      },
++      payload: null,
++    };
++    const interruptedQuestion: EventProjectionUserQuestionLifecycleMessage = {
++      ...messageBase({ id: "question-interrupted", seq: 2 }),
++      kind: "user-question-lifecycle",
++      interactionId: "pi-question-2",
++      lifecycle: "interrupted",
++      status: "interrupted",
++      questions: [],
++      answers: null,
++      statusReason: "user",
++    };
++    const terminal = assistantMessage({ id: "terminal", seq: 3 });
++
++    const groups = groupCompletedTurnMessages(
++      completedTurn([secretsForm, interruptedQuestion, terminal], terminal),
++    );
++
++    expect(summarySourceMessageIds(groups)).toEqual([
++      ["form-secrets", "question-interrupted"],
++    ]);
++  });
+ });
+diff --git a/packages/thread-view/test/timeline-view.test.ts b/packages/thread-view/test/timeline-view.test.ts
+index ff860360be89ebe5b39e70b6bcb3f9fe459c0cc8..691f63901d67444d66efd36e528802f4d623f3d8 100644
+--- a/packages/thread-view/test/timeline-view.test.ts
++++ b/packages/thread-view/test/timeline-view.test.ts
+@@ -5,6 +5,7 @@ import type {
+   TimelineConversationRow,
+   TimelineDelegationWorkRow,
+   TimelineFileChangeWorkRow,
++  TimelineFormWorkRow,
+   TimelineRowBase,
+   TimelineRowStatus,
+   TimelineToolWorkRow,
+@@ -846,6 +847,45 @@ describe("reasoning within activity groups", () => {
+     ]);
+     expect(rows[1]?.id).toBe("warning");
+   });
++
++  it("keeps plugin form rows standalone instead of folding them into step or bundle summaries", () => {
++    const formRow: TimelineFormWorkRow = {
++      ...baseRow("form-1", { sourceSeqStart: 2, sourceSeqEnd: 2 }),
++      kind: "work",
++      workKind: "form",
++      status: "completed",
++      interactionId: "pint-1",
++      lifecycle: "submitted",
++      pluginId: "ask-user-question",
++      rendererId: "ask-user-question",
++      title: "Strategy",
++      statusReason: null,
++      presentation: {
++        label: { pending: "Asking a question", completed: "Asked" },
++        icon: { glyph: "MessageQuestion" },
++        title: "Answered Strategy — Inline",
++        detail: "- Strategy — Inline",
++      },
++      payload: {
++        questions: [{ question: "Which strategy?", header: "Strategy" }],
++        answers: { "Which strategy?": "Inline" },
++      },
++    };
++    const rows = buildTimelineViewRows([
++      toolRow({ id: "tool-before", sourceSeqStart: 1, sourceSeqEnd: 1 }),
++      formRow,
++      toolRow({ id: "tool-after", sourceSeqStart: 3, sourceSeqEnd: 3 }),
++      assistantRow({ id: "response", sourceSeqStart: 4, sourceSeqEnd: 4 }),
++    ]);
++
++    expect(rows.map((row) => row.id)).toEqual([
++      "tool-before",
++      "form-1",
++      "tool-after",
++      "response",
++    ]);
++    expect(rows[1]).toEqual(formRow);
++  });
+ });
+ 
+ describe("rolling up the open step of a running turn", () => {

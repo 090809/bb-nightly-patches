@@ -1,0 +1,1528 @@
+diff --git a/apps/server/src/internal/tool-calls.ts b/apps/server/src/internal/tool-calls.ts
+index 944838f2ce83d59405f0497815a70a115ded301f..9ecd697c11b603f4668a759ff4b5e990ca4fc2de 100644
+--- a/apps/server/src/internal/tool-calls.ts
++++ b/apps/server/src/internal/tool-calls.ts
+@@ -8,14 +8,8 @@ import type { Hono } from "hono";
+ import type { AppDeps } from "../types.js";
+ import { ApiError } from "../errors.js";
+ import { requireThreadEnvironment } from "../services/lib/entity-lookup.js";
+-import {
+-  runThreadPluginToolCall,
+-  unsupportedToolCallResponse,
+-} from "../services/plugins/thread-tool-call.js";
+-import {
+-  handleUpdateEnvironmentDirectoryToolCall,
+-  UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
+-} from "../services/threads/thread-environment-directory.js";
++import { dispatchDynamicToolCall } from "../services/plugins/dynamic-tool-dispatch.js";
++import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME } from "../services/threads/thread-environment-directory.js";
+ import { requireAuthenticatedDaemonSession } from "./session-state.js";
+ 
+ const textEncoder = new TextEncoder();
+@@ -76,30 +70,20 @@ export function registerInternalToolCallRoutes(app: Hono, deps: AppDeps): void {
+         );
+       }
+ 
+-      if (payload.tool === UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME) {
+-        return context.json(
+-          await handleUpdateEnvironmentDirectoryToolCall(deps, {
+-            currentEnvironment: environment,
+-            input: payload.arguments,
+-            thread,
+-            turnId: payload.turnId,
+-          }),
+-        );
+-      }
+-
+       const roundTrip = new AbortController();
+-      const response = runThreadPluginToolCall(deps, {
+-        arguments: payload.arguments,
++      const response = dispatchDynamicToolCall(deps, {
+         callId: payload.callId,
+-        roundTrip: AbortSignal.any([context.req.raw.signal, roundTrip.signal]),
++        environment,
++        input: payload.arguments,
++        signal: AbortSignal.any([context.req.raw.signal, roundTrip.signal]),
+         thread,
+-        tool: payload.tool,
++        toolName: payload.tool,
++        turnId: payload.turnId,
+       });
+-      if (response !== null) {
+-        return streamToolCallResponse(response, roundTrip);
++      if (payload.tool === UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME) {
++        return context.json(await response);
+       }
+-
+-      return context.json(unsupportedToolCallResponse(payload.tool));
++      return streamToolCallResponse(response, roundTrip);
+     },
+   );
+ }
+diff --git a/apps/server/src/services/plugins/dynamic-tool-dispatch.ts b/apps/server/src/services/plugins/dynamic-tool-dispatch.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e5d41b144f9577dbe76a83132c0c214b20938fa
+--- /dev/null
++++ b/apps/server/src/services/plugins/dynamic-tool-dispatch.ts
+@@ -0,0 +1,184 @@
++import { randomUUID } from "node:crypto";
++import type { EnvironmentRow } from "@bb/db";
++import type { DynamicTool, Thread, ToolCallResponse } from "@bb/domain";
++import type {
++  PluginAgentToolContentPart,
++  PluginAgentToolContext,
++  PluginAgentToolResult,
++  PluginDynamicToolDescriptor,
++} from "@get-bb/plugin-sdk";
++import type { AppDeps } from "../../types.js";
++import { deliverDetachedToolResult } from "./detached-tool-result-delivery.js";
++import {
++  findPluginAgentTool,
++  invokePluginAgentTool,
++} from "./plugin-agent-contributions.js";
++import type { PluginAgentToolRecord } from "./plugin-api.js";
++import {
++  requirePluginToolCallRegistry,
++  type DynamicToolSelection,
++} from "./plugin-tool-calls.js";
++import {
++  handleUpdateEnvironmentDirectoryToolCall,
++  UPDATE_ENVIRONMENT_DIRECTORY_TOOL,
++  UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
++} from "../threads/thread-environment-directory.js";
++
++interface DispatchDynamicToolCallArgs {
++  callId: string;
++  currentTool?: { pluginId: string; record: PluginAgentToolRecord };
++  environment: EnvironmentRow;
++  input: unknown;
++  signal: AbortSignal;
++  thread: Thread;
++  toolName: string;
++  turnId: string;
++}
++
++function failedResponse(text: string): ToolCallResponse {
++  return {
++    success: false,
++    contentItems: [{ type: "inputText", text }],
++  };
++}
++
++function descriptor(tool: DynamicTool): PluginDynamicToolDescriptor {
++  return {
++    name: tool.name,
++    description: tool.description,
++    inputSchema: tool.inputSchema,
++  };
++}
++
++function fallbackSelection(args: {
++  currentTool?: { pluginId: string; record: PluginAgentToolRecord };
++}): DynamicToolSelection[] {
++  const selection: DynamicToolSelection[] = [
++    { pluginId: null, tool: UPDATE_ENVIRONMENT_DIRECTORY_TOOL },
++  ];
++  if (args.currentTool) {
++    selection.push({
++      pluginId: args.currentTool.pluginId,
++      tool: {
++        name: args.currentTool.record.name,
++        description: args.currentTool.record.description,
++        inputSchema: args.currentTool.record.inputSchema,
++      },
++    });
++  }
++  return selection;
++}
++
++function selectedTools(args: {
++  currentTool?: { pluginId: string; record: PluginAgentToolRecord };
++  threadId: string;
++}): DynamicToolSelection[] {
++  const selection =
++    requirePluginToolCallRegistry().threadToolSelection(args.threadId) ??
++    fallbackSelection({ currentTool: args.currentTool });
++  return selection.flatMap((entry) => {
++    if (entry.pluginId === null) return [entry];
++    const owner = findPluginAgentTool(entry.tool.name);
++    return owner?.pluginId === entry.pluginId ? [entry] : [];
++  });
++}
++
++function publicResult(response: ToolCallResponse): PluginAgentToolResult {
++  const content: PluginAgentToolContentPart[] = response.contentItems.map(
++    (item) => {
++      if (item.type === "inputText") {
++        return { type: "text", text: item.text };
++      }
++      const match = /^data:([^;]+);base64,(.*)$/s.exec(item.imageUrl);
++      return match
++        ? { type: "image", mimeType: match[1]!, data: match[2]! }
++        : { type: "text", text: item.imageUrl };
++    },
++  );
++  return {
++    content,
++    ...(response.success ? {} : { isError: true }),
++  };
++}
++
++function toolContext(
++  deps: AppDeps,
++  args: Omit<DispatchDynamicToolCallArgs, "input" | "toolName" | "callId"> & {
++    currentTool: { pluginId: string; record: PluginAgentToolRecord };
++  },
++): PluginAgentToolContext {
++  const list = async (): Promise<readonly PluginDynamicToolDescriptor[]> =>
++    selectedTools({
++      currentTool: args.currentTool,
++      threadId: args.thread.id,
++    }).map((entry) => descriptor(entry.tool));
++
++  return {
++    threadId: args.thread.id,
++    projectId: args.thread.projectId,
++    signal: args.signal,
++    experimental_dynamicTools: {
++      list,
++      async call({ name, arguments: input }) {
++        if (typeof name !== "string" || name.length === 0) {
++          return publicResult(failedResponse("Unsupported tool"));
++        }
++        const tools = await list();
++        if (!tools.some((tool) => tool.name === name)) {
++          return publicResult(failedResponse(`Unsupported tool: ${name}`));
++        }
++        return publicResult(
++          await dispatchDynamicToolCall(deps, {
++            ...args,
++            callId: `nested-${randomUUID()}`,
++            input,
++            toolName: name,
++          }),
++        );
++      },
++    },
++  };
++}
++
++export async function dispatchDynamicToolCall(
++  deps: AppDeps,
++  args: DispatchDynamicToolCallArgs,
++): Promise<ToolCallResponse> {
++  if (args.toolName === UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME) {
++    return handleUpdateEnvironmentDirectoryToolCall(deps, {
++      currentEnvironment: args.environment,
++      input: args.input,
++      thread: args.thread,
++      turnId: args.turnId,
++    });
++  }
++
++  const pluginTool = findPluginAgentTool(args.toolName);
++  if (!pluginTool) return failedResponse(`Unsupported tool: ${args.toolName}`);
++
++  return requirePluginToolCallRegistry().run({
++    pluginId: pluginTool.pluginId,
++    threadId: args.thread.id,
++    callId: args.callId,
++    toolName: args.toolName,
++    roundTrip: args.signal,
++    invoke: (signal) =>
++      invokePluginAgentTool(pluginTool, {
++        input: args.input,
++        ctx: toolContext(deps, {
++          ...args,
++          currentTool: pluginTool,
++          signal,
++        }),
++      }),
++    onDetachedResult: ({ response, wakeIdleThread, dispatch }) =>
++      deliverDetachedToolResult(deps, {
++        threadId: args.thread.id,
++        toolName: args.toolName,
++        presentation: pluginTool.record.presentation,
++        response,
++        wakeIdleThread,
++        dispatch,
++      }),
++  });
++}
+diff --git a/apps/server/src/services/plugins/plugin-tool-calls.ts b/apps/server/src/services/plugins/plugin-tool-calls.ts
+index b3ea4eaad9de390e6ecf2ed7f83f0b8c47911641..bb35e3ae10c234ccec44de9027ad006984110279 100644
+--- a/apps/server/src/services/plugins/plugin-tool-calls.ts
++++ b/apps/server/src/services/plugins/plugin-tool-calls.ts
+@@ -1,10 +1,15 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
+-import type { ToolCallResponse } from "@bb/domain";
++import type { DynamicTool, ToolCallResponse } from "@bb/domain";
+ import type { ServerLogger } from "../../types.js";
+ 
+ export const PLUGIN_TOOL_CALL_AWAITING_USER_RESULT_TEXT =
+   "The request is shown to the user. A successful result will arrive separately. Do not ask again or assume an answer. Continue independent work; if blocked, briefly say what you are waiting for and end your turn.";
+ 
++export interface DynamicToolSelection {
++  pluginId: string | null;
++  tool: DynamicTool;
++}
++
+ export interface RunPluginToolCallArgs {
+   pluginId: string;
+   threadId: string;
+@@ -70,6 +75,10 @@ function pluginStoppedError(pluginId: string): Error {
+ export class PluginToolCallRegistry {
+   private readonly calls = new Set<TrackedPluginToolCall>();
+   private readonly deliveries = new Set<Promise<void>>();
++  private readonly selections = new Map<
++    string,
++    readonly DynamicToolSelection[]
++  >();
+   private readonly logger: ServerLogger;
+   private dispatch: DetachedPluginToolResultDispatch = "now";
+ 
+@@ -221,6 +230,23 @@ export class PluginToolCallRegistry {
+     }
+   }
+ 
++  setThreadToolSelection(
++    threadId: string,
++    selection: readonly DynamicToolSelection[],
++  ): void {
++    this.selections.set(threadId, selection);
++  }
++
++  threadToolSelection(
++    threadId: string,
++  ): readonly DynamicToolSelection[] | undefined {
++    return this.selections.get(threadId);
++  }
++
++  clearThreadToolSelection(threadId: string): void {
++    this.selections.delete(threadId);
++  }
++
+   get size(): number {
+     return this.calls.size;
+   }
+@@ -241,6 +267,17 @@ export function requirePluginToolCallRegistry(): PluginToolCallRegistry {
+   return registry;
+ }
+ 
++export function getPluginToolCallRegistry():
++  | PluginToolCallRegistry
++  | undefined {
++  return registry;
++}
++
++export function clearThreadToolSelections(threadIds: readonly string[]): void {
++  for (const threadId of threadIds)
++    registry?.clearThreadToolSelection(threadId);
++}
++
+ export function abortPluginToolCallsForThreads(
+   threadIds: readonly string[],
+   reason: string,
+diff --git a/apps/server/src/services/threads/thread-lifecycle.ts b/apps/server/src/services/threads/thread-lifecycle.ts
+index 857298546af10aa587a85080ede74522dac5ff74..a9898f07557b223d54542598202ce1499e0c6fd4 100644
+--- a/apps/server/src/services/threads/thread-lifecycle.ts
++++ b/apps/server/src/services/threads/thread-lifecycle.ts
+@@ -95,7 +95,10 @@ import { cancelAbandonedProviderCreations } from "./thread-environment-providers
+ import { scheduleThreadProvisioningAdvance } from "./thread-provisioning.js";
+ import { isPreStartThreadStatus } from "./thread-status.js";
+ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "./background-task-reconciliation.js";
+-import { abortPluginToolCallsForThreads } from "../plugins/plugin-tool-calls.js";
++import {
++  abortPluginToolCallsForThreads,
++  clearThreadToolSelections,
++} from "../plugins/plugin-tool-calls.js";
+ import { preservePathPluginsInside } from "../plugins/path-plugin-preservation.js";
+ import { joinHostPathSegments } from "../lib/host-path.js";
+ import type {
+@@ -526,6 +529,7 @@ export function requestThreadStorageDeletion(
+     reason: "thread-deleted",
+   });
+   abortPluginToolCallsForThreads([thread.id], "thread-deleted");
++  clearThreadToolSelections([thread.id]);
+   const host =
+     environment === null ? null : getHost(deps.db, environment.hostId);
+   if (
+@@ -1183,6 +1187,7 @@ function finalizeDeletedThreadInTransaction(
+   deps: ThreadLifecycleTransactionDeps,
+   thread: NonNullable<ReturnType<typeof getThread>>,
+ ): void {
++  clearThreadToolSelections([thread.id]);
+   clearThreadProvisionSchedule(thread.id);
+   if (thread.environmentId !== null && thread.storageDeletedAt === null) {
+     return;
+diff --git a/apps/server/src/services/threads/thread-runtime-config.ts b/apps/server/src/services/threads/thread-runtime-config.ts
+index bcab3fb74dcd210ca01cb4e16f5582bf2af65df3..3773c14f514ad4a8b5978cdd6bde24c45a74500e 100644
+--- a/apps/server/src/services/threads/thread-runtime-config.ts
++++ b/apps/server/src/services/threads/thread-runtime-config.ts
+@@ -48,9 +48,14 @@ import {
+ import { resolveDeprecatedWorkspaceProvisionType } from "../environments/environment-response.js";
+ import { markTurnTraceSpan } from "../system/turn-trace.js";
+ import { sliceUtf16Head } from "@bb/text-utils";
++import { getPluginToolCallRegistry } from "../plugins/plugin-tool-calls.js";
+ 
+ const UPDATE_ENVIRONMENT_DIRECTORY_INSTRUCTIONS =
+   "When the user asks you to move this thread to another checkout, worktree, or directory, or when you create a worktree or center this task's work in a different repository or checkout than this thread's directory, make sure the target directory exists, then call `update_environment_directory` with its absolute path so bb's working directory and Changes view match the active repository. After it succeeds, end the current turn; bb starts the next turn in the updated environment automatically so you can continue there.";
++const AUTO_REVIEWER_PLUGIN_ID = "auto-reviewer";
++const AUTO_REVIEWER_MINIMAL_INSTRUCTIONS =
++  "You are the read-only BB Auto-Reviewer judge. Never invoke tools; reply only with raw JSON.";
++const CODEX_MINIMAL_RUNTIME_ENV = "BB_CODEX_MINIMAL_RUNTIME";
+ 
+ export interface ThreadRuntimeCommandEnvironment {
+   hostId: string;
+@@ -262,6 +267,56 @@ export async function resolveThreadRuntimeCommandConfig(
+     throw new ApiError(404, "host_not_found", "Host not found");
+   }
+ 
++  if (args.thread.originPluginId === AUTO_REVIEWER_PLUGIN_ID) {
++    const baseContributedEnv = mergeHostAndProviderEnvironment(
++      await resolveHostEnvironment(deps, {
++        hostId: host.id,
++        projectId: project.id,
++      }),
++      await resolvePluginProviderEnv({
++        providerId: args.thread.providerId,
++        context: {
++          threadId: args.thread.id,
++          projectId: project.id,
++          hostId: host.id,
++        },
++      }),
++    );
++    const contributedEnv =
++      args.thread.providerId === "codex"
++        ? mergeHostAndProviderEnvironment(baseContributedEnv, [
++            {
++              name: CODEX_MINIMAL_RUNTIME_ENV,
++              value: "1",
++              source: { plugin: AUTO_REVIEWER_PLUGIN_ID },
++              reason:
++                "Disable non-essential Codex startup features for auto-reviewer judge",
++              recordValue: true,
++            },
++          ])
++        : baseContributedEnv;
++    markTurnTraceSpan("runtimeConfig.env");
++    const threadStoragePath = await requireLiveThreadStoragePath(deps, {
++      hostId: args.environment.hostId,
++      threadId: args.thread.id,
++    });
++    markTurnTraceSpan("runtimeConfig.built");
++    getPluginToolCallRegistry()?.setThreadToolSelection(args.thread.id, []);
++    return {
++      additionalWorkspaceFolders: [],
++      contributedEnv,
++      dynamicTools: [],
++      injectedSkillSources: [],
++      instructionMode: "append",
++      instructions: AUTO_REVIEWER_MINIMAL_INSTRUCTIONS,
++      mcpServers: [],
++      projectId: args.thread.projectId,
++      providerId: args.thread.providerId,
++      threadStoragePath,
++      workspacePath,
++    };
++  }
++
+   const candidateFolders = listEnvironmentExtraFolderPaths(deps.db, {
+     additionalPaths: environment.additionalPaths,
+     hostId: args.environment.hostId,
+@@ -434,6 +489,10 @@ export async function resolveThreadRuntimeCommandConfig(
+     threadId: args.thread.id,
+   });
+   markTurnTraceSpan("runtimeConfig.built");
++  getPluginToolCallRegistry()?.setThreadToolSelection(
++    args.thread.id,
++    dynamicToolContributions.map(({ pluginId, tool }) => ({ pluginId, tool })),
++  );
+   return {
+     additionalWorkspaceFolders,
+     contributedEnv,
+diff --git a/apps/server/test/internal/internal-tool-call-regressions.test.ts b/apps/server/test/internal/internal-tool-call-regressions.test.ts
+index aca3ca04067ec07f3681ef80909d809083976d65..9ad6a45b1ace04e39583628e0ec0744938aebaaa 100644
+--- a/apps/server/test/internal/internal-tool-call-regressions.test.ts
++++ b/apps/server/test/internal/internal-tool-call-regressions.test.ts
+@@ -373,6 +373,185 @@ describe("plugin tool calls that outlive their round trip", () => {
+     });
+   });
+ 
++  it("detaches a nested user-input call and delivers its eventual result", async () => {
++    await withTestHarness(async (harness) => {
++      const { session, thread } = seedIdleProviderThread(harness, 4);
++      const outer: PluginAgentToolRecord = {
++        name: "outer_tool",
++        description: "Calls the waiting tool",
++        presentation: null,
++        instructions: null,
++        inputSchema: {},
++        parse: (input) => ({ ok: true, value: input }),
++        execute: () => "unused",
++      };
++      const inner: PluginAgentToolRecord = {
++        name: "wait_for_user",
++        description: "Wait",
++        presentation: {
++          label: { pending: "Asking", completed: "Asked" },
++          icon: { glyph: "MessageQuestion" },
++        },
++        instructions: null,
++        inputSchema: {},
++        parse: (input) => ({ ok: true, value: input }),
++        execute: () => "unused",
++      };
++      requirePluginToolCallRegistry().setThreadToolSelection(thread.id, [
++        {
++          pluginId: "fixture",
++          tool: {
++            name: outer.name,
++            description: outer.description,
++            inputSchema: outer.inputSchema,
++          },
++        },
++        {
++          pluginId: "fixture",
++          tool: {
++            name: inner.name,
++            description: inner.description,
++            inputSchema: inner.inputSchema,
++          },
++        },
++      ]);
++      let innerSignal: AbortSignal | undefined;
++      setPluginAgentContributions({
++        listSkillRootContributions: () => [],
++        listAgentTools: () => [],
++        listInstructionContributions: () => [],
++        findAgentTool: (name) => {
++          const record =
++            name === outer.name
++              ? outer
++              : name === inner.name
++                ? inner
++                : undefined;
++          return record ? { pluginId: "fixture", record } : undefined;
++        },
++        resolveMention: async () => ({ ok: false, error: "unused" }),
++        invokeAgentTool: async ({ record, ctx }) => {
++          if (record.name === outer.name) {
++            const nested = await ctx.experimental_dynamicTools.call({
++              name: inner.name,
++              arguments: {},
++            });
++            if (typeof nested === "string") {
++              return {
++                success: true,
++                contentItems: [{ type: "inputText", text: nested }],
++              };
++            }
++            return {
++              success: nested.isError !== true,
++              contentItems: nested.content.map((part) =>
++                part.type === "text"
++                  ? { type: "inputText" as const, text: part.text }
++                  : {
++                      type: "inputImage" as const,
++                      imageUrl: `data:${part.mimeType};base64,${part.data}`,
++                    },
++              ),
++            };
++          }
++          innerSignal = ctx.signal;
++          const pending =
++            harness.deps.pendingInteractions.requestPluginInteraction({
++              pluginId: "fixture",
++              rendererId: "question",
++              threadId: ctx.threadId,
++              title: "Question",
++              payload: {},
++              presentation: {
++                label: { pending: "Asking", completed: "Asked" },
++                icon: { glyph: "MessageQuestion" },
++              },
++              describeSubmission: null,
++              timeoutMs: 10_000,
++              signal: ctx.signal,
++              owner: { pluginId: "fixture" },
++            });
++          detachActivePluginToolCallForUserInput();
++          const result = await pending;
++          return result.outcome === "submitted"
++            ? {
++                success: true,
++                contentItems: [
++                  {
++                    type: "inputText",
++                    text: `answered: ${String(result.value)}`,
++                  },
++                ],
++              }
++            : {
++                success: false,
++                contentItems: [
++                  { type: "inputText", text: `cancelled: ${result.reason}` },
++                ],
++              };
++        },
++      });
++      try {
++        const response = await harness.app.request(
++          "/internal/session/tool-call",
++          {
++            method: "POST",
++            headers: internalAuthHeaders(harness),
++            body: JSON.stringify({
++              sessionId: session.id,
++              threadId: thread.id,
++              providerThreadId: "provider-thread",
++              turnId: "turn",
++              callId: "outer-call",
++              tool: outer.name,
++            }),
++          },
++        );
++        await expect(response.json()).resolves.toEqual({
++          success: true,
++          contentItems: [
++            {
++              type: "inputText",
++              text: PLUGIN_TOOL_CALL_AWAITING_USER_RESULT_TEXT,
++            },
++          ],
++        });
++        const [interaction] =
++          harness.deps.pendingInteractions.listPendingThreadInteractions(
++            thread.id,
++          );
++        expect(interaction).toBeDefined();
++        expect(innerSignal?.aborted).toBe(false);
++
++        const late = await harness.app.request(
++          `/api/v1/threads/${thread.id}/interactions/${interaction!.id}/respond`,
++          {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify({ value: "nested answer" }),
++          },
++        );
++        expect(late.status).toBe(200);
++        await vi.waitFor(() => {
++          expect(
++            listQueuedThreadCommands(harness, "turn.submit", thread.id),
++          ).toHaveLength(1);
++        });
++        expect(turnRequestedEvents(harness, thread.id).at(-1)).toMatchObject({
++          systemMessageKind: "tool-result-delivered",
++          systemMessageSubject: {
++            kind: "tool-call",
++            toolName: inner.name,
++          },
++        });
++      } finally {
++        harness.deps.pendingInteractions.interruptPluginInteractions("fixture");
++        requirePluginToolCallRegistry().clearThreadToolSelection(thread.id);
++        setPluginAgentContributions(undefined);
++      }
++    });
++  });
++
+   it("does not wake an idle thread for a failed detached result", async () => {
+     await withTestHarness(async (harness) => {
+       const { session, thread } = seedIdleProviderThread(harness, 2);
+diff --git a/apps/server/test/services/plugins/plugin-agent-tools.test.ts b/apps/server/test/services/plugins/plugin-agent-tools.test.ts
+index 7e70ace9e525bfacef3acf459bcbe8a6cf95c207..fdbe21b7f7cbf25b1050202deb30e91cbd7e240c 100644
+--- a/apps/server/test/services/plugins/plugin-agent-tools.test.ts
++++ b/apps/server/test/services/plugins/plugin-agent-tools.test.ts
+@@ -6,6 +6,7 @@ import { z } from "zod";
+ import { type DbConnection } from "@bb/db";
+ import { createMigratedConnection } from "@bb/db/testing";
+ import { encodeClientTurnRequestIdNumber } from "@bb/domain";
++import { hostDaemonCommandSchema } from "@bb/host-daemon-contract";
+ import type { Logger } from "@bb/logger";
+ import { RESERVED_AGENT_TOOL_NAMES } from "@get-bb/plugin-sdk/internal/host-policy";
+ import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+@@ -18,6 +19,7 @@ import {
+   buildThreadStartCommand,
+   prepareTurnSubmitCommandPayload,
+ } from "../../../src/services/threads/thread-commands.js";
++import { resolveThreadRuntimeCommandConfig } from "../../../src/services/threads/thread-runtime-config.js";
+ import { UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME } from "../../../src/services/threads/thread-environment-directory.js";
+ import { internalAuthHeaders } from "../../helpers/commands.js";
+ import { readJson } from "../../helpers/json.js";
+@@ -38,6 +40,13 @@ import { createNoopTelemetryService } from "../../../src/services/system/telemet
+ 
+ const logger = testLogger as unknown as Logger;
+ 
++const unsupportedDynamicTools = {
++  list: async () => [],
++  call: async () => {
++    throw new Error("Nested dynamic tools are unavailable in this unit test");
++  },
++};
++
+ async function writePlugin(
+   dir: string,
+   options: { name: string; serverSource: string },
+@@ -179,6 +188,7 @@ describe("bb.agents.registerTool", () => {
+       threadId: "thr_1",
+       projectId: "proj_1",
+       signal: new AbortController().signal,
++      experimental_dynamicTools: unsupportedDynamicTools,
+     };
+     const alpha = service.findAgentTool("alpha_tool")!;
+     await expect(
+@@ -266,6 +276,7 @@ describe("bb.agents.registerTool", () => {
+       threadId: "thr_1",
+       projectId: "proj_1",
+       signal: new AbortController().signal,
++      experimental_dynamicTools: unsupportedDynamicTools,
+     };
+     const found = service.findAgentTool("search_issues")!;
+     await expect(
+@@ -1246,3 +1257,333 @@ describe("internal tool-call dispatch to plugin tools", () => {
+     });
+   });
+ });
++
++const nestedPluginSource = `
++  import { z } from "zod";
++  export default function plugin(bb: any) {
++    bb.agents.registerTool({
++      name: "strict_add",
++      description: "Adds two numbers",
++      parameters: z.object({ a: z.number(), b: z.number() }),
++      execute: ({ a, b }: any) => "sum=" + (a + b),
++    });
++    bb.agents.registerTool({
++      name: "failing_tool",
++      description: "Always fails",
++      parameters: { type: "object" },
++      execute: () => { throw new Error("nested boom"); },
++    });
++    bb.agents.registerTool({
++      name: "hidden_tool",
++      description: "Not selected",
++      parameters: { type: "object" },
++      execute: () => "hidden",
++    });
++    bb.agents.registerTool({
++      name: "list_selected",
++      description: "Lists selected tools",
++      parameters: { type: "object" },
++      execute: async (_input: any, ctx: any) =>
++        JSON.stringify(await ctx.experimental_dynamicTools.list()),
++    });
++    bb.agents.registerTool({
++      name: "nested_call",
++      description: "Calls another selected tool",
++      parameters: z.object({ name: z.string(), arguments: z.unknown() }),
++      execute: (input: any, ctx: any) =>
++        ctx.experimental_dynamicTools.call(input),
++    });
++    bb.agents.registerTool({
++      name: "slow_tool",
++      description: "Waits for cancellation",
++      parameters: { type: "object" },
++      execute: async (_input: any, ctx: any) => {
++        globalThis.__nestedSlowSignal = ctx.signal;
++        await new Promise<void>((resolve) => {
++          if (ctx.signal.aborted) return resolve();
++          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
++        });
++        return { content: [{ type: "text", text: "slow cancelled" }], isError: true };
++      },
++    });
++    bb.agents.configure(() => ({
++      tools: ["strict_add", "failing_tool", "list_selected", "nested_call", "slow_tool"],
++      skills: [],
++    }));
++  }
++`;
++
++describe("nested dynamic tool dispatch", () => {
++  async function installNestedPlugin(
++    harness: TestAppHarness,
++    pluginsDir: string,
++  ) {
++    const rootDir = await writePlugin(pluginsDir, {
++      name: "bb-plugin-nested",
++      serverSource: nestedPluginSource,
++    });
++    const entry = await harness.pluginService.installPath(rootDir);
++    expect(entry.status).toBe("running");
++    const { host, session } = seedHostSession(harness.deps, {
++      id: "host-nested-tools",
++    });
++    const { project } = seedProjectWithSource(harness.deps, {
++      hostId: host.id,
++    });
++    const environmentPath = join(
++      harness.config.dataDir,
++      "nested-tools-workspace",
++    );
++    const environment = seedEnvironment(harness.deps, {
++      hostId: host.id,
++      projectId: project.id,
++      path: environmentPath,
++    });
++    const thread = seedThread(harness.deps, {
++      projectId: project.id,
++      environmentId: environment.id,
++      providerId: "codex",
++    });
++    const execution = await buildExecutionOptions(
++      harness.deps,
++      { model: "gpt-5" },
++      { threadId: thread.id },
++    );
++    await buildThreadStartCommand(harness.deps, {
++      environment,
++      execution,
++      fork: null,
++      permissionEscalation: "ask",
++      input: textInput("hello"),
++      projectId: project.id,
++      providerId: "codex",
++      requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
++      syncGeneratedTitle: false,
++      thread,
++    });
++    return { environmentPath, session, thread };
++  }
++
++  function postToolCall(
++    harness: TestAppHarness,
++    ids: { session: { id: string }; thread: { id: string } },
++    tool: string,
++    args: unknown,
++  ) {
++    return harness.app.request("/internal/session/tool-call", {
++      method: "POST",
++      headers: internalAuthHeaders(harness),
++      body: JSON.stringify({
++        sessionId: ids.session.id,
++        threadId: ids.thread.id,
++        providerThreadId: "provider-nested-tools",
++        turnId: "turn-nested-tools",
++        callId: `call-${tool}`,
++        tool,
++        arguments: args,
++      }),
++    });
++  }
++
++  it("lists only selected tools and keeps direct and nested results identical", async () => {
++    await withTestHarness(async (harness) => {
++      const pluginsDir = await mkdtemp(join(tmpdir(), "bb-nested-tools-"));
++      try {
++        const ids = await installNestedPlugin(harness, pluginsDir);
++        const listedResponse = await postToolCall(
++          harness,
++          ids,
++          "list_selected",
++          {},
++        );
++        const listed = (await readJson(listedResponse)) as {
++          contentItems: Array<{ type: string; text: string }>;
++        };
++        const descriptors = JSON.parse(listed.contentItems[0]!.text) as Array<{
++          name: string;
++          description: string;
++          inputSchema: unknown;
++        }>;
++        expect(descriptors.map((tool) => tool.name)).toEqual([
++          UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
++          "strict_add",
++          "failing_tool",
++          "list_selected",
++          "nested_call",
++          "slow_tool",
++        ]);
++        expect(descriptors).not.toContainEqual(
++          expect.objectContaining({ name: "hidden_tool" }),
++        );
++        expect(descriptors[1]).toMatchObject({
++          name: "strict_add",
++          description: "Adds two numbers",
++          inputSchema: {
++            type: "object",
++            properties: { a: { type: "number" }, b: { type: "number" } },
++          },
++        });
++
++        for (const testCase of [
++          { tool: "strict_add", arguments: { a: 2, b: 3 } },
++          { tool: "strict_add", arguments: { a: 2 } },
++          { tool: "failing_tool", arguments: {} },
++          {
++            tool: UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
++            arguments: { path: ids.environmentPath },
++          },
++        ]) {
++          const direct = await postToolCall(
++            harness,
++            ids,
++            testCase.tool,
++            testCase.arguments,
++          );
++          const nested = await postToolCall(harness, ids, "nested_call", {
++            name: testCase.tool,
++            arguments: testCase.arguments,
++          });
++          expect(await readJson(nested)).toEqual(await readJson(direct));
++        }
++
++        const hidden = await postToolCall(harness, ids, "nested_call", {
++          name: "hidden_tool",
++          arguments: {},
++        });
++        await expect(readJson(hidden)).resolves.toEqual({
++          success: false,
++          contentItems: [
++            { type: "inputText", text: "Unsupported tool: hidden_tool" },
++          ],
++        });
++      } finally {
++        await rm(pluginsDir, { recursive: true, force: true });
++      }
++    });
++  });
++
++  it("aborts a nested call through the caller context signal", async () => {
++    await withTestHarness(async (harness) => {
++      const pluginsDir = await mkdtemp(join(tmpdir(), "bb-nested-cancel-"));
++      const globalSignals = globalThis as {
++        __nestedSlowSignal?: AbortSignal;
++      };
++      try {
++        const ids = await installNestedPlugin(harness, pluginsDir);
++        const response = await postToolCall(harness, ids, "nested_call", {
++          name: "slow_tool",
++          arguments: {},
++        });
++        for (
++          let attempt = 0;
++          attempt < 100 && !globalSignals.__nestedSlowSignal;
++          attempt += 1
++        ) {
++          await new Promise<void>((resolve) => setImmediate(resolve));
++        }
++        expect(globalSignals.__nestedSlowSignal).toBeDefined();
++        expect(globalSignals.__nestedSlowSignal!.aborted).toBe(false);
++        await response.body!.cancel();
++        expect(globalSignals.__nestedSlowSignal!.aborted).toBe(true);
++      } finally {
++        delete globalSignals.__nestedSlowSignal;
++        await rm(pluginsDir, { recursive: true, force: true });
++      }
++    });
++  });
++
++  it("strips dynamic tools, skills, and instructions for auto-reviewer judge threads", async () => {
++    await withTestHarness(async (harness) => {
++      const workspaceDir = await mkdtemp(join(tmpdir(), "bb-judge-minimal-"));
++      try {
++        await writeFile(join(workspaceDir, "AGENTS.md"), "# Workspace rules\n");
++        const { host } = seedHostSession(harness.deps, {
++          id: "host-auto-reviewer-minimal",
++        });
++        const { project } = seedProjectWithSource(harness.deps, {
++          hostId: host.id,
++        });
++        const environment = seedEnvironment(harness.deps, {
++          projectId: project.id,
++          hostId: host.id,
++          path: workspaceDir,
++          status: "ready",
++        });
++        const normalThread = seedThread(harness.deps, {
++          projectId: project.id,
++          environmentId: environment.id,
++          providerId: "codex",
++        });
++        const judgeThread = seedThread(harness.deps, {
++          projectId: project.id,
++          environmentId: environment.id,
++          providerId: "codex",
++          originPluginId: "auto-reviewer",
++        });
++
++        const normalConfig = await resolveThreadRuntimeCommandConfig(
++          harness.deps,
++          {
++            environment,
++            model: "gpt-6-luna",
++            thread: normalThread,
++          },
++        );
++        expect(normalConfig.dynamicTools.map((t) => t.name)).toContain(
++          UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
++        );
++        expect(normalConfig.instructions).toContain(
++          UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
++        );
++
++        const judgeConfig = await resolveThreadRuntimeCommandConfig(
++          harness.deps,
++          {
++            environment,
++            model: "gpt-6-luna",
++            thread: judgeThread,
++          },
++        );
++        expect(judgeConfig.dynamicTools).toEqual([]);
++        expect(judgeConfig.injectedSkillSources).toEqual([]);
++        expect(judgeConfig.mcpServers).toEqual([]);
++        expect(judgeConfig.contributedEnv).toContainEqual({
++          name: "BB_CODEX_MINIMAL_RUNTIME",
++          value: "1",
++          source: { plugin: "auto-reviewer" },
++          reason:
++            "Disable non-essential Codex startup features for auto-reviewer judge",
++          recordValue: true,
++        });
++        expect(judgeConfig.instructions.length).toBeGreaterThan(0);
++        expect(judgeConfig.instructions).not.toContain(
++          UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
++        );
++
++        const judgeExecution = await buildExecutionOptions(
++          harness.deps,
++          { model: "gpt-6-luna" },
++          { threadId: judgeThread.id },
++        );
++        const judgeStartCommand = await buildThreadStartCommand(harness.deps, {
++          environment,
++          execution: judgeExecution,
++          fork: null,
++          permissionEscalation: "ask",
++          input: textInput("judge prompt"),
++          projectId: project.id,
++          providerId: "codex",
++          requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
++          syncGeneratedTitle: false,
++          thread: judgeThread,
++        });
++        expect(judgeStartCommand.mcpServers).toEqual([]);
++        expect(() =>
++          hostDaemonCommandSchema.parse(judgeStartCommand),
++        ).not.toThrow();
++      } finally {
++        await rm(workspaceDir, { recursive: true, force: true });
++      }
++    });
++  });
++});
+diff --git a/docs/api_to_audit.md b/docs/api_to_audit.md
+index 5a19f5def3b026446010317a06e12cc553fb5303..d3e8bf6f9499371fef45650d4754e2967d41c371 100644
+--- a/docs/api_to_audit.md
++++ b/docs/api_to_audit.md
+@@ -1152,6 +1152,15 @@ can no longer change, and `threads.experimental_export` still reads it.
+ purge, including the deletes a user makes. Plugin caller: Storage & retention
+ keeps a copy of the threads it moves to cold storage.
+ 
++`on("interaction.approval", handler)` answers core's pre-registration approval
++checkpoint before a provider approval request becomes a user-facing pending
++card. A handler returns `allow_once`, `deny`, or `ask_user` (with optional
++`reason`). When any plugin registers `interaction.approval`, threads running in
++`permissionMode: "auto"` execute providers in `accept-edits` (`approvalReviewer:
++"user"`) so native sandboxes stay enabled while approvals route through the
++hook chain. Handlers fail safe to `ask_user` on throw, timeout, or invalid
++decision.
++
+ Docs: `backend-events.md`, `backend-sdk.md`.
+ 
+ **Audit before stabilizing.**
+@@ -1552,6 +1561,35 @@ too (today only timeline rows are). Settle whether a row persisted with a
+ namespaced glyph should ever be rewritten when the plugin renames or removes
+ the icon; today it simply falls back.
+ 
++## `PluginAgentToolContext.experimental_dynamicTools`
++
++Exposes `list()` and `call({ name, arguments })` inside every native agent
++tool. `list()` returns `PluginDynamicToolDescriptor[]` (`name`, `description`,
++and `inputSchema`) from the thread's latest resolved runtime configuration.
++Deselected and unloaded plugin contributions are absent. `call()` accepts only
++a listed tool and returns a `PluginAgentToolResult`.
++
++Core records the selection while resolving thread runtime configuration.
++`dispatchDynamicToolCall` in
++`apps/server/src/services/plugins/dynamic-tool-dispatch.ts` is the shared path
++for `/internal/session/tool-call` and nested calls. Both use the same built-in
++handler, plugin argument validation, result normalization,
++`PluginToolCallRegistry`, cancellation, and detached-result delivery. Nested
++calls receive fresh call ids and inherit the caller context's signal. The
++built-in directory operation keeps its existing provisioning and cancellation
++behavior. The fake plugin host implements the same discovery and result
++contract for standalone plugin tests.
++
++Docs: `backend-cli-agents.md` (nested dynamic tools), Plugin Guide, Agent
++tools & skills (`plugins/plugin-api-docs/src/surfaces.ts`).
++
++**Audit before stabilizing.** Verify selection behavior when a turn resolves
++new configuration but the provider keeps its existing session, the safe
++fallback when no selection has been recorded, recursive-call policy, and the
++conversion from core `ToolCallResponse` to `PluginAgentToolResult`. Confirm
++that direct and nested calls retain identical validation, error, cancellation,
++and detached behavior across built-in and plugin tools.
++
+ ## `experimental_buildBridgeToolCallContent`
+ 
+ **Kept experimental (2026-08-22).** Drop the legacy input and settle the image
+diff --git a/packages/plugin-sdk/src/__tests__/public-types.test.ts b/packages/plugin-sdk/src/__tests__/public-types.test.ts
+index bd657a65164f9ddbeb599c8b7e492c13add6052b..54c300881234a55c3b67055205f25b0926776165 100644
+--- a/packages/plugin-sdk/src/__tests__/public-types.test.ts
++++ b/packages/plugin-sdk/src/__tests__/public-types.test.ts
+@@ -37,6 +37,8 @@ type ExpectedBbPluginApiKey =
+ 
+ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
+   "BbPluginApi",
++  "InteractionApprovalHookContext",
++  "InteractionApprovalHookDecision",
+   "MessageDispatchHookContext",
+   "MessageDispatchHookDecision",
+   "PluginAgents",
+@@ -72,6 +74,8 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
+   "PluginDispatchExecution",
+   "PluginDispatchExecutionSources",
+   "PluginDispatchInput",
++  "PluginDynamicToolDescriptor",
++  "PluginDynamicTools",
+   "PluginEvents",
+   "ExperimentalPluginWebSocket",
+   "ExperimentalPluginWebSocketContext",
+diff --git a/packages/plugin-sdk/src/backend-contract.ts b/packages/plugin-sdk/src/backend-contract.ts
+index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843377b0d75 100644
+--- a/packages/plugin-sdk/src/backend-contract.ts
++++ b/packages/plugin-sdk/src/backend-contract.ts
+@@ -1,4 +1,6 @@
+ import type {
++  ApprovalPendingInteractionPayload,
++  DynamicTool,
+   EnvironmentRemoval,
+   Environment,
+   Host,
+@@ -799,6 +801,33 @@ export interface MessageDispatchHookContext {
+   parentThreadId: string | null;
+ }
+ 
++/**
++ * What an `interaction.approval` hook receives before core registers a
++ * user-facing pending approval interaction.
++ */
++export interface InteractionApprovalHookContext {
++  readonly thread: ThreadResponse;
++  readonly projectId: string;
++  readonly environmentId: string;
++  readonly cwd: string;
++  readonly providerId: string;
++  readonly turnId: string;
++  readonly permissionMode: PermissionMode;
++  readonly payload: ApprovalPendingInteractionPayload;
++  readonly signal: AbortSignal;
++}
++
++/**
++ * What an `interaction.approval` hook answers:
++ * - `allow_once`: approve the single request without showing a pending card
++ * - `deny`: deny the request without showing a pending card
++ * - `ask_user`: fall through to core's normal pending approval flow
++ */
++export type InteractionApprovalHookDecision =
++  | { readonly action: "allow_once"; readonly reason?: string }
++  | { readonly action: "deny"; readonly reason?: string }
++  | { readonly action: "ask_user"; readonly reason?: string };
++
+ /**
+  * The hooks a plugin can answer, each mapping its key to the context core
+  * hands the handler and the decision core acts on. `on()` and the handler type
+@@ -814,6 +843,9 @@ export interface MessageDispatchHookContext {
+  *
+  * `thread.delete_finalize` runs before core finishes deleting a thread by
+  * removing its rows from the database, so a plugin can copy the thread first.
++ *
++ * `interaction.approval` is the pre-registration approval review checkpoint run
++ * before a provider approval request becomes a user-facing pending card.
+  */
+ export interface PluginHookSignatures {
+   "message.dispatch": {
+@@ -824,6 +856,10 @@ export interface PluginHookSignatures {
+     context: ThreadDeleteFinalizeHookContext;
+     decision: ThreadDeleteFinalizeHookDecision;
+   };
++  "interaction.approval": {
++    context: InteractionApprovalHookContext;
++    decision: InteractionApprovalHookDecision;
++  };
+ }
+ 
+ /**
+@@ -1257,10 +1293,27 @@ export type PluginAgentToolResult =
+   | string
+   | { content: PluginAgentToolContentPart[]; isError?: boolean };
+ 
++export type PluginDynamicToolDescriptor = Pick<
++  DynamicTool,
++  "name" | "description" | "inputSchema"
++>;
++
++export interface PluginDynamicTools {
++  /** Return the dynamic tools selected for this thread's current runtime configuration. */
++  list(): Promise<readonly PluginDynamicToolDescriptor[]>;
++  /** Invoke a selected dynamic tool through bb's complete tool-call dispatch path. */
++  call(args: {
++    name: string;
++    arguments: unknown;
++  }): Promise<PluginAgentToolResult>;
++}
++
+ /** Per-call context handed to a native tool's execute. */
+ export interface PluginAgentToolContext {
+   threadId: string;
+   projectId: string;
++  /** Discover and call the dynamic tools selected for this thread. Nested plugin calls share this context's cancellation and detached-result lifecycle. */
++  readonly experimental_dynamicTools: PluginDynamicTools;
+   /**
+    * Aborts when the tool-call request is cancelled, the thread is stopped or
+    * deleted, or this plugin is disposed. Opening a form with `bb.ui.requestInput`
+diff --git a/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts b/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts
+index aefe9fd8edca3f4d0ff14313bb9cfc3175e6a0ed..f63018fe726f48367ffeb9b0dde800f6cd3f6644 100644
+--- a/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts
++++ b/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts
+@@ -1214,6 +1214,74 @@ describe("agent tools", () => {
+     ).rejects.toThrow('tool "lookup_doc" arguments are invalid');
+   });
+ 
++  it("supports selected dynamic-tool discovery and nested calls", async () => {
++    const { bb, harness } = createFakePluginHost();
++    bb.agents.registerTool({
++      name: "strict_add",
++      description: "Adds two numbers",
++      parameters: z.object({ a: z.number(), b: z.number() }),
++      execute: ({ a, b }) => `sum=${a + b}`,
++    });
++    bb.agents.registerTool({
++      name: "hidden_tool",
++      description: "Not selected",
++      parameters: { type: "object" },
++      execute: () => "hidden",
++    });
++    bb.agents.registerTool({
++      name: "inspect_tools",
++      description: "Inspects and calls selected tools",
++      parameters: { type: "object" },
++      execute: async (_input, ctx) => {
++        const tools = await ctx.experimental_dynamicTools.list();
++        const sum = await ctx.experimental_dynamicTools.call({
++          name: "strict_add",
++          arguments: { a: 2, b: 3 },
++        });
++        const invalid = await ctx.experimental_dynamicTools.call({
++          name: "strict_add",
++          arguments: { a: 2 },
++        });
++        const hidden = await ctx.experimental_dynamicTools.call({
++          name: "hidden_tool",
++          arguments: {},
++        });
++        return JSON.stringify({ tools, sum, invalid, hidden });
++      },
++    });
++    bb.agents.configure(() => ({
++      tools: ["strict_add", "inspect_tools"],
++      skills: [],
++    }));
++    await harness.resolveAgentConfiguration(configurationContext);
++
++    const result = await harness.callAgentTool("inspect_tools", {});
++    const observed = JSON.parse(String(result)) as {
++      tools: Array<{ name: string; inputSchema: unknown }>;
++      sum: unknown;
++      invalid: { isError?: boolean; content: Array<{ text: string }> };
++      hidden: { isError?: boolean; content: Array<{ text: string }> };
++    };
++    expect(observed.tools.map((tool) => tool.name)).toEqual([
++      "strict_add",
++      "inspect_tools",
++    ]);
++    expect(observed.tools[0]?.inputSchema).toMatchObject({
++      type: "object",
++      properties: { a: { type: "number" } },
++    });
++    expect(observed.sum).toEqual({
++      content: [{ type: "text", text: "sum=5" }],
++    });
++    expect(observed.invalid.isError).toBe(true);
++    expect(observed.invalid.content[0]?.text).toContain(
++      'Invalid arguments for tool "strict_add"',
++    );
++    expect(observed.hidden).toEqual({
++      content: [{ type: "text", text: "Unsupported tool: hidden_tool" }],
++      isError: true,
++    });
++  });
+   it("lets a tool presentation name one of the plugin's own declared icons and nothing else, like production", () => {
+     const { bb } = createFakePluginHost({
+       pluginId: "tooled",
+diff --git a/packages/plugin-sdk/src/testing/fake-plugin-host.ts b/packages/plugin-sdk/src/testing/fake-plugin-host.ts
+index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41eaa5f8a2 100644
+--- a/packages/plugin-sdk/src/testing/fake-plugin-host.ts
++++ b/packages/plugin-sdk/src/testing/fake-plugin-host.ts
+@@ -1043,6 +1043,7 @@ function createFakePluginHostInternal(
+ 
+   // --- agents ---
+   const agentTools: FakeAgentToolRecord[] = [];
++  const selectedAgentTools = new Map<string, FakeAgentToolRecord[]>();
+   const providerRegistrations: NormalizedPluginProviderDeclaration[] = [];
+   const providerEnvResolvers = new Map<
+     string,
+@@ -1349,6 +1350,7 @@ function createFakePluginHostInternal(
+   } = {
+     "message.dispatch": null,
+     "thread.delete_finalize": null,
++    "interaction.approval": null,
+   };
+   const environmentCompositions = new Map<
+     string,
+@@ -1803,6 +1805,96 @@ function createFakePluginHostInternal(
+     invalidated = true;
+   }
+ 
++  function nestedToolFailure(
++    name: string,
++    error: unknown,
++  ): PluginAgentToolResult {
++    return {
++      content: [
++        {
++          type: "text",
++          text: `Tool "${name}" failed: ${errorMessage(error)}`,
++        },
++      ],
++      isError: true,
++    };
++  }
++
++  function makeAgentToolContext(
++    record: FakeAgentToolRecord,
++    ids: { threadId: string; projectId: string },
++    signal: AbortSignal,
++    dynamicTools?: PluginAgentToolContext["experimental_dynamicTools"],
++  ): PluginAgentToolContext {
++    const list = async () =>
++      (selectedAgentTools.get(ids.threadId) ?? [record]).map((tool) => ({
++        name: tool.name,
++        description: tool.description,
++        inputSchema: tool.inputSchema,
++      }));
++    return {
++      ...ids,
++      signal,
++      experimental_dynamicTools: dynamicTools ?? {
++        list,
++        async call({ name, arguments: input }) {
++          if (typeof name !== "string" || name.length === 0) {
++            return {
++              content: [{ type: "text", text: "Unsupported tool" }],
++              isError: true,
++            };
++          }
++          const selected = await list();
++          const target =
++            selectedAgentTools
++              .get(ids.threadId)
++              ?.find((tool) => tool.name === name) ??
++            (selected.some((tool) => tool.name === name) ? record : undefined);
++          if (!target || target.name !== name) {
++            return {
++              content: [{ type: "text", text: `Unsupported tool: ${name}` }],
++              isError: true,
++            };
++          }
++          const parsed = target.parse(input);
++          if (!parsed.ok) {
++            return {
++              content: [
++                {
++                  type: "text",
++                  text: `Invalid arguments for tool "${name}": ${parsed.error}`,
++                },
++              ],
++              isError: true,
++            };
++          }
++          const execution = Promise.resolve()
++            .then(async () => {
++              const result = await target.execute(
++                parsed.value,
++                makeAgentToolContext(target, ids, signal),
++              );
++              return typeof result === "string"
++                ? { content: [{ type: "text" as const, text: result }] }
++                : result;
++            })
++            .catch((error: unknown) => nestedToolFailure(name, error));
++          if (signal.aborted) return nestedToolFailure(name, signal.reason);
++          const onAbort = () =>
++            resolveAborted(nestedToolFailure(name, signal.reason));
++          let resolveAborted!: (result: PluginAgentToolResult) => void;
++          const aborted = new Promise<PluginAgentToolResult>((resolve) => {
++            resolveAborted = resolve;
++            signal.addEventListener("abort", onAbort, { once: true });
++          });
++          return Promise.race([execution, aborted]).finally(() =>
++            signal.removeEventListener("abort", onAbort),
++          );
++        },
++      },
++    };
++  }
++
+   const harness: FakePluginHarness = {
+     get behavior() {
+       return this;
+@@ -2360,20 +2452,29 @@ function createFakePluginHostInternal(
+           `tool "${name}" arguments are invalid: ${parsed.error}`,
+         );
+       }
+-      return record.execute(parsed.value, {
+-        threadId: ctx?.threadId ?? "thread-test",
+-        projectId: ctx?.projectId ?? "project-test",
+-        signal: ctx?.signal ?? new AbortController().signal,
+-      });
++      return record.execute(
++        parsed.value,
++        makeAgentToolContext(
++          record,
++          {
++            threadId: ctx?.threadId ?? "thread-test",
++            projectId: ctx?.projectId ?? "project-test",
++          },
++          ctx?.signal ?? new AbortController().signal,
++          ctx?.experimental_dynamicTools,
++        ),
++      );
+     },
+ 
+     async resolveAgentConfiguration(context) {
+       if (agentConfigurationProvider === null) {
+-        return {
++        const result = {
+           tools: [...agentTools],
+           skills: [...agentSkillIds],
+           instructions: null,
+         };
++        selectedAgentTools.set(context.thread.id, result.tools);
++        return result;
+       }
+       const pluginMetadata = deepFreezePluginMetadata(
+         validatePluginMetadata(context.pluginMetadata ?? {}),
+@@ -2386,7 +2487,7 @@ function createFakePluginHostInternal(
+           value: agentConfigurationProvider({ ...context, pluginMetadata }),
+         });
+         const selectedTools = new Set(normalized.toolIds);
+-        return {
++        const result = {
+           tools: agentTools
+             .filter((tool) => selectedTools.has(tool.name))
+             .map((tool) => {
+@@ -2400,8 +2501,11 @@ function createFakePluginHostInternal(
+           skills: normalized.skillIds,
+           instructions: normalized.instructions,
+         };
++        selectedAgentTools.set(context.thread.id, result.tools);
++        return result;
+       } catch (error) {
+         emitLog("warn", `agent configure failed: ${errorMessage(error)}`);
++        selectedAgentTools.set(context.thread.id, []);
+         return { tools: [], skills: [], instructions: null };
+       }
+     },
+diff --git a/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md b/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md
+index ecb20eac7315169efb54a84126ece3a760d089aa..b93c688e4eb8e33ca95415ce2be5a8c13be0715a 100644
+--- a/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md
++++ b/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md
+@@ -216,6 +216,34 @@ become a tool error, not a plugin crash) or a plain JSON-schema object
+ execution duplicate registrations are rejected; across plugins the earlier
+ plugin wins and yours is dropped with the reason in your status detail.
+ 
++### Nested dynamic tools
++
++Every tool context exposes `experimental_dynamicTools` for composing other
++BB-owned dynamic tools without provider-specific code:
++
++```ts
++async execute(_input, ctx) {
++  const available = await ctx.experimental_dynamicTools.list();
++  const result = await ctx.experimental_dynamicTools.call({
++    name: "docs_search",
++    arguments: { query: "release policy" },
++  });
++  return { content: [{ type: "text", text: JSON.stringify({ available, result }) }] };
++}
++```
++
++`list()` resolves to `{ name, description, inputSchema }[]` for the tools
++selected by the thread's latest runtime configuration, including built-in
++dynamic tools and excluding deselected or unloaded plugin contributions.
++`call()` accepts only a selected tool and returns a
++`PluginAgentToolResult`. Input validation, built-in dispatch, errors, images,
++cancellation, and detached results use the same server path as the provider's
++direct tool calls. The caller context's `signal` governs nested plugin-tool
++work. Built-in dynamic tools retain their direct provisioning and cancellation
++behavior. A nested `bb.ui.requestInput()` detaches the nested call, not its
++caller, and its eventual result is delivered separately. There is no core recursion limit;
++composing tools must prevent recursive loops and bound their output.
++
+ `presentation` is optional: `label` supplies static, concise titles for the
+ pending and completed states (each limited to 80 characters; a longer label
+ rejects the registration), `icon` a host glyph name or one of this plugin's
+diff --git a/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md b/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md
+index beb905979ac3d528437c139b34e581160af4474b..8c3823b993e59233e1816737e9da2b86411497ca 100644
+--- a/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md
++++ b/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md
+@@ -92,6 +92,13 @@ await harness.behavior.experimental_emitHostWorkerExit("host-test");
+ await harness.lifecycle.dispose(); // abort services, hooks LIFO, close database; stale bb throws
+ ```
+ 
++Agent tools receive `ctx.experimental_dynamicTools` in the fake host too.
++`resolveAgentConfiguration(context)` records the selected tools for
++`context.thread.id`; nested `list()` and `call()` use that selection. Before a
++selection is resolved, a tool can discover and call only itself. Nested invalid
++input and failures return an `isError` tool result, while direct
++`callAgentTool()` argument validation keeps its existing throwing behavior.
++
+ The exported `makePluginAgentConfigurationContext`,
+ `makeMessageDispatchHookContext`, `makeHostResponse`, `makeThreadResponse`,
+ `makeQueueEntry`, and `makeTurnFailedEvent` fixtures return complete
+diff --git a/plugins/plugin-api-docs/src/surfaces.ts b/plugins/plugin-api-docs/src/surfaces.ts
+index fe844c9a0e7efd67e07ab281cd6660f031e4f13e..ca41c6d7c2727cc69b194dc370a839a00b5d07e5 100644
+--- a/plugins/plugin-api-docs/src/surfaces.ts
++++ b/plugins/plugin-api-docs/src/surfaces.ts
+@@ -1242,11 +1242,14 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
+         bullets: [
+           "Give agents native tools that work like bb's built-in ones",
+           "Choose per thread which tools and skills are available",
++          "Discover and invoke selected dynamic tools from within a tool",
+           "Add instructions to the system prompt when a session starts",
+         ],
+         apiSymbols: [
+           "PluginAgents",
+           "PluginAgentToolContext",
++          "PluginDynamicTools",
++          "PluginDynamicToolDescriptor",
+           "PluginRowPresentation",
+           "PluginRowLabels",
+         ],
+@@ -1453,6 +1456,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
+           "MessageDispatchHookContext",
+           "PluginDispatchEnvironmentIntent",
+           "MessageDispatchHookDecision",
++          "InteractionApprovalHookContext",
++          "InteractionApprovalHookDecision",
+         ],
+         firstParty: ["Concurrency limit", "Drafts"],
+         experimental: true,

@@ -1,0 +1,34 @@
+{
+  "id": "code-mode-core",
+  "patchFile": "0001-code-mode-core.patch",
+  "patchSha256": "33921cc01c4b8e0c2860ee5b4df56fe0f6f0269cc02cbcb3c3ffe8747eac5724",
+  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "ownedPaths": [
+    "apps/server/src/internal/tool-calls.ts",
+    "apps/server/src/services/plugins/dynamic-tool-dispatch.ts",
+    "apps/server/src/services/plugins/plugin-tool-calls.ts",
+    "apps/server/src/services/threads/thread-lifecycle.ts",
+    "apps/server/src/services/threads/thread-runtime-config.ts",
+    "apps/server/test/internal/internal-tool-call-regressions.test.ts",
+    "apps/server/test/services/plugins/plugin-agent-tools.test.ts",
+    "docs/api_to_audit.md",
+    "packages/plugin-sdk/src/__tests__/public-types.test.ts",
+    "packages/plugin-sdk/src/backend-contract.ts",
+    "packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts",
+    "packages/plugin-sdk/src/testing/fake-plugin-host.ts",
+    "plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md",
+    "plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md",
+    "plugins/plugin-api-docs/src/surfaces.ts"
+  ],
+  "buildTargets": [
+    "@get-bb/plugin-sdk",
+    "@bb/server",
+    "bb-guide",
+    "plugin-api-docs"
+  ],
+  "testCommands": [
+    "pnpm --filter @get-bb/plugin-sdk run build:types",
+    "pnpm --filter @get-bb/plugin-sdk exec vitest run src/__tests__/public-types.test.ts src/testing/__tests__/fake-plugin-host.test.ts",
+    "pnpm --filter @bb/server exec vitest run test/internal/internal-tool-call-regressions.test.ts test/services/plugins/plugin-agent-tools.test.ts"
+  ]
+}
