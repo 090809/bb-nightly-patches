@@ -1,0 +1,1743 @@
+diff --git a/apps/app/src/components/thread/timeline/ThreadTimelineSurface.test.tsx b/apps/app/src/components/thread/timeline/ThreadTimelineSurface.test.tsx
+index bbeee601b1ecc0f58ec702fa8a77cf431c901387..9e5b6d50e005fe47e1f573ec03cc794dd56b7537 100644
+--- a/apps/app/src/components/thread/timeline/ThreadTimelineSurface.test.tsx
++++ b/apps/app/src/components/thread/timeline/ThreadTimelineSurface.test.tsx
+@@ -3,6 +3,7 @@
+ import {
+   act,
+   cleanup,
++  fireEvent,
+   render,
+   screen,
+   waitFor,
+@@ -13,6 +14,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { MemoryRouter } from "react-router-dom";
+ import { BottomAnchorContext } from "@/components/ui/bottom-anchored-scroll-body.js";
+ import {
++  commandRow,
+   conversationRow,
+   systemRow,
+   toolRow,
+@@ -370,4 +372,82 @@ describe("ThreadTimelineSurface thinking status line", () => {
+     expect(screen.getByText("Compacting context…")).toBeTruthy();
+     expect(screen.queryByText("Preparing test suite")).toBeNull();
+   });
++
++  it("shows an expandable live status row for a pending command buried above an assistant message and stays expanded across phase transitions", () => {
++    const user = conversationRow({
++      id: "user-1",
++      role: "user",
++      text: "Run POC-3",
++      seq: 1,
++      startedAt: 1_000,
++      createdAt: 1_000,
++    });
++    const pendingSsh = commandRow({
++      id: "cmd-ssh",
++      command:
++        "ssh -o StrictHostKeyChecking=no ubuntu@192.0.2.10 'kubectl get pods -w'",
++      status: "pending",
++      output: "Applying node update...\nWaiting for Ready...",
++      seq: 2,
++      startedAt: 2_000,
++      createdAt: 2_000,
++    });
++    const thought = systemRow({
++      id: "reason-1",
++      systemKind: "operation",
++      operationKind: "reasoning",
++      title: "Thought",
++      detail: "Waiting for terraform apply",
++      status: "completed",
++      seq: 3,
++      startedAt: 3_000,
++      createdAt: 3_000,
++      completedAt: 4_000,
++    });
++    const assistant = conversationRow({
++      id: "assistant-1",
++      role: "assistant",
++      text: "POC-3 is running, waiting for tofu apply...",
++      seq: 4,
++      startedAt: 5_000,
++      createdAt: 5_000,
++    });
++
++    const view = renderSurface({
++      activeThinking: null,
++      timelineRows: [user, pendingSsh, thought, assistant],
++    });
++
++    expect(screen.queryByText("Ran 1 command")).toBeNull();
++    expect(screen.getByText("Running 1 command")).toBeTruthy();
++
++    expect(screen.queryByText("Working...")).toBeNull();
++    const statusButton = screen.getByRole("button", {
++      name: /^Running ssh -o StrictHostKeyChecking=no/,
++    });
++    expect(statusButton.getAttribute("aria-expanded")).toBe("false");
++
++    fireEvent.click(statusButton);
++    expect(statusButton.getAttribute("aria-expanded")).toBe("true");
++    expect(screen.getByText(/Waiting for Ready\.\.\./)).toBeTruthy();
++    expect(screen.getByText(/Last: Assistant message/)).toBeTruthy();
++
++    view.rerenderWith({
++      activeThinking: null,
++      timelineRows: [
++        user,
++        { ...pendingSsh, status: "completed", exitCode: 0, completedAt: 6_000 },
++        thought,
++        assistant,
++      ],
++    });
++
++    const updatedButton = screen.getByRole("button", {
++      name: "Waiting for next step…",
++    });
++    expect(updatedButton.getAttribute("aria-expanded")).toBe("true");
++    expect(
++      screen.getByText("Turn is still active — waiting for the next step."),
++    ).toBeTruthy();
++  });
+ });
+diff --git a/apps/app/src/components/thread/timeline/ThreadTimelineSurface.tsx b/apps/app/src/components/thread/timeline/ThreadTimelineSurface.tsx
+index 6e0b46cc0d65cc80d70890c2e01c889ec9d41cb6..69fef022b706db5c5d04d7b34ce308beaa5c8ac3 100644
+--- a/apps/app/src/components/thread/timeline/ThreadTimelineSurface.tsx
++++ b/apps/app/src/components/thread/timeline/ThreadTimelineSurface.tsx
+@@ -32,6 +32,7 @@ import type { PluginMessageActionSlot } from "@/lib/plugin-slots";
+ import { TimelineStatusIndicator } from "./TimelineStatusIndicator.js";
+ import type { TimelineTitleActionResolver } from "./TimelineTitleView.js";
+ import { TimelineReasoningExpansionProvider } from "./TimelineReasoningExpansion.js";
++import { deriveActiveTurnStatus } from "./active-turn-status.js";
+ import {
+   TimelineWorkingIndicator,
+   workingIndicatorLabel,
+@@ -198,15 +199,29 @@ export function ThreadTimelineSurface({
+     setLastThinkingLabel({ id: activeThinking.id, label: liveThinkingLabel });
+   }
+   const ongoingIndicatorKey =
+-    showActiveThinking && activeThinking
+-      ? activeThinking.id
+-      : (ongoingIndicatorLabel ?? "working");
++    ongoingIndicatorLabel !== undefined
++      ? `explicit:${ongoingIndicatorLabel}`
++      : "active-turn-status";
+   const timelineRowsWithPendingStop = useTimelineRowsWithPendingStop({
+     rows: timelineRows,
+     isStopping,
+     stoppingAnchorAt,
+     threadId,
+   });
++  const activeTurnStatus = useMemo(
++    () =>
++      deriveActiveTurnStatus({
++        timelineRows: timelineRowsWithPendingStop,
++        activeThinking: showActiveThinking ? activeThinking : null,
++        explicitLabel: ongoingIndicatorLabel,
++      }),
++    [
++      timelineRowsWithPendingStop,
++      showActiveThinking,
++      activeThinking,
++      ongoingIndicatorLabel,
++    ],
++  );
+   const isOngoingIndicatorSustained = useSustainedFlag(
+     showOngoingIndicator,
+     SHORT_LIVED_STATUS_DELAY_MS,
+@@ -303,6 +318,7 @@ export function ThreadTimelineSurface({
+             <HeightTransition visible={isOngoingIndicatorVisible}>
+               <TimelineWorkingIndicator
+                 key={ongoingIndicatorKey}
++                activeStatus={activeTurnStatus}
+                 details={activeThinkingDetails}
+                 reasoningId={activeThinking?.id}
+                 isThinking={showActiveThinking}
+diff --git a/apps/app/src/components/thread/timeline/TimelineWorkingIndicator.tsx b/apps/app/src/components/thread/timeline/TimelineWorkingIndicator.tsx
+index f04d24f540ee999fdda8215d7ab73ef03203c7f2..79872aeb4574d3bc361b1f29917603b0a540f827 100644
+--- a/apps/app/src/components/thread/timeline/TimelineWorkingIndicator.tsx
++++ b/apps/app/src/components/thread/timeline/TimelineWorkingIndicator.tsx
+@@ -1,7 +1,19 @@
+-import { extractThinkingStatusLine } from "@bb/thread-view";
++import {
++  durationToCompactString,
++  extractThinkingStatusLine,
++} from "@bb/thread-view";
+ import { ActivityMotion } from "@bb/shared-ui/activity-motion";
++import { Icon } from "@bb/shared-ui/icon";
+ import { cn } from "@bb/shared-ui/lib/utils";
++import { useSecondTick } from "@/hooks/useSecondTick";
++import { MarkdownPreview } from "../../ui/markdown-preview.js";
++import {
++  formatTurnStepCounts,
++  type ActiveTurnPhase,
++  type ActiveTurnStatus,
++} from "./active-turn-status.js";
+ import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
++import { LiveDurationText } from "./LiveDurationText.js";
+ import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
+ import { TimelineStatusIndicator } from "./TimelineStatusIndicator.js";
+ 
+@@ -12,6 +24,7 @@ interface TimelineWorkingIndicatorProps {
+   isThinking?: boolean;
+   details?: string;
+   reasoningId?: string;
++  activeStatus?: ActiveTurnStatus;
+ }
+ 
+ export function workingIndicatorLabel({
+@@ -31,12 +44,233 @@ export function workingIndicatorLabel({
+   return "Working...";
+ }
+ 
++function idlePhaseDescription(phase: ActiveTurnPhase): string {
++  switch (phase) {
++    case "waiting-start":
++      return "Prompt sent — waiting for the model to start responding.";
++    case "waiting-model":
++      return "No active tools running — waiting for the model's next response.";
++    case "continuing":
++      return "Turn is still active — waiting for the next step.";
++    case "thinking":
++      return "Reasoning in progress.";
++    case "running-work":
++    case "explicit":
++      return "";
++  }
++}
++
++function LiveTurnElapsed({ startedAt }: { startedAt: number }) {
++  const elapsedMs = useSecondTick() - startedAt;
++  if (elapsedMs <= 1_000) return null;
++  return (
++    <span className="inline-flex items-center gap-1 tabular-nums">
++      <span>Turn</span>
++      <span>{durationToCompactString(elapsedMs)}</span>
++    </span>
++  );
++}
++
++function LiveRelativeAgo({ timestamp }: { timestamp: number }) {
++  const elapsedMs = useSecondTick() - timestamp;
++  if (elapsedMs <= 1_000) return null;
++  return (
++    <span className="shrink-0 tabular-nums">
++      ({durationToCompactString(elapsedMs)} ago)
++    </span>
++  );
++}
++
++function ActiveTurnStatusBody({
++  activeStatus,
++}: {
++  activeStatus: ActiveTurnStatus;
++}) {
++  const stepSummary = formatTurnStepCounts(activeStatus.stepCounts);
++  const hasFooter =
++    activeStatus.turnStartedAt !== null ||
++    activeStatus.lastActivity !== null ||
++    stepSummary !== null;
++
++  return (
++    <div className="ms-1.5 flex flex-col gap-2.5 border-l border-border-seam py-1 pl-3 text-xs">
++      {activeStatus.pendingItems.length > 0 ? (
++        <div className="flex flex-col gap-2">
++          {activeStatus.pendingItems.map((item) => (
++            <div key={item.id} className="flex flex-col gap-1">
++              <div className="flex items-center justify-between gap-2">
++                <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
++                  <Icon
++                    name={item.glyph}
++                    className="size-3.5 shrink-0 text-muted-foreground"
++                  />
++                  <span className="truncate">{item.title}</span>
++                </span>
++                <span
++                  aria-hidden="true"
++                  className="shrink-0 font-mono text-2xs tabular-nums text-subtle-foreground"
++                >
++                  <LiveDurationText startedAt={item.startedAt} />
++                </span>
++              </div>
++              {item.detail ? (
++                <div className="truncate font-mono text-2xs text-muted-foreground">
++                  {item.detail}
++                </div>
++              ) : null}
++              {item.outputTail ? (
++                <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 px-2 py-1 font-mono text-2xs leading-relaxed text-muted-foreground">
++                  {item.outputTail}
++                </pre>
++              ) : null}
++            </div>
++          ))}
++        </div>
++      ) : null}
++
++      {activeStatus.thinkingText ? (
++        <div className="max-h-64 overflow-auto">
++          <MarkdownPreview
++            className="text-muted-foreground"
++            content={activeStatus.thinkingText}
++            imagePolicy="alt-text"
++            incrementalBlocks={true}
++            wideBlockLayout="contained"
++          />
++        </div>
++      ) : null}
++
++      {activeStatus.pendingItems.length === 0 && !activeStatus.thinkingText ? (
++        <div className="text-muted-foreground">
++          {idlePhaseDescription(activeStatus.phase)}
++        </div>
++      ) : null}
++
++      {hasFooter ? (
++        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-subtle-foreground">
++          {activeStatus.turnStartedAt !== null ? (
++            <LiveTurnElapsed startedAt={activeStatus.turnStartedAt} />
++          ) : null}
++          {activeStatus.lastActivity !== null ? (
++            <span className="inline-flex min-w-0 items-center gap-1">
++              {activeStatus.turnStartedAt !== null ? (
++                <span aria-hidden="true">·</span>
++              ) : null}
++              <span className="truncate">
++                Last: {activeStatus.lastActivity.label}
++              </span>
++              <LiveRelativeAgo timestamp={activeStatus.lastActivity.at} />
++            </span>
++          ) : null}
++          {stepSummary ? (
++            <span className="inline-flex items-center gap-1">
++              {activeStatus.turnStartedAt !== null ||
++              activeStatus.lastActivity !== null ? (
++                <span aria-hidden="true">·</span>
++              ) : null}
++              <span>{stepSummary}</span>
++            </span>
++          ) : null}
++        </div>
++      ) : null}
++    </div>
++  );
++}
++
+ export function TimelineWorkingIndicator({
+   label,
+   isThinking = false,
+   details,
+   reasoningId,
++  activeStatus,
+ }: TimelineWorkingIndicatorProps) {
++  if (activeStatus !== undefined) {
++    if (
++      activeStatus.phase === "explicit" ||
++      !activeStatus.hasExpandableDetails
++    ) {
++      return (
++        <TimelineStatusIndicator
++          label={
++            <span className="inline-flex min-w-0 items-center gap-1.5">
++              <ActivityMotion motion="shine" className="min-w-0 truncate">
++                {activeStatus.headerText}
++              </ActivityMotion>
++              {activeStatus.durationStartedAt !== null ? (
++                <span
++                  aria-hidden="true"
++                  className="shrink-0 font-mono text-xs tabular-nums text-subtle-foreground"
++                >
++                  <LiveDurationText
++                    startedAt={activeStatus.durationStartedAt}
++                  />
++                </span>
++              ) : null}
++            </span>
++          }
++          className={cn("mt-4 flex", INDICATOR_HEADER_CLASS_NAME)}
++        />
++      );
++    }
++
++    const leadingGlyph =
++      activeStatus.pendingItems.length === 1
++        ? activeStatus.pendingItems[0]!.glyph
++        : undefined;
++
++    return (
++      <div className="mt-4">
++        <ExpandableTimelineRow
++          reasoningExpansionKey={
++            activeStatus.phase === "thinking"
++              ? (activeStatus.thinkingId ?? undefined)
++              : undefined
++          }
++          expandable={true}
++          leadingIcon={leadingGlyph}
++          headerClassName={INDICATOR_HEADER_CLASS_NAME}
++          title={{
++            segments: [
++              {
++                text: activeStatus.headerText,
++                em: false,
++                shimmer: true,
++                truncate: true,
++              },
++            ],
++            decorations: [],
++            tone: "default",
++            action: null,
++            plain: activeStatus.headerText,
++          }}
++          titleContent={
++            <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
++              <ActivityMotion
++                motion="shine"
++                className="min-w-0 overflow-hidden text-ellipsis whitespace-pre text-muted-foreground"
++              >
++                {activeStatus.headerText}
++              </ActivityMotion>
++              {activeStatus.durationStartedAt !== null ? (
++                <span
++                  aria-hidden="true"
++                  className="shrink-0 font-mono text-xs tabular-nums text-subtle-foreground"
++                >
++                  <LiveDurationText
++                    startedAt={activeStatus.durationStartedAt}
++                  />
++                </span>
++              ) : null}
++            </span>
++          }
++          renderBody={() => (
++            <ActiveTurnStatusBody activeStatus={activeStatus} />
++          )}
++        />
++      </div>
++    );
++  }
++
+   const resolvedLabel = workingIndicatorLabel({ label, isThinking, details });
+   const hasDetails = (details?.trim().length ?? 0) > 0;
+ 
+diff --git a/apps/app/src/components/thread/timeline/active-turn-status.test.ts b/apps/app/src/components/thread/timeline/active-turn-status.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f65092abeaa3a76c3294e4fb8231bab6ddb1f43d
+--- /dev/null
++++ b/apps/app/src/components/thread/timeline/active-turn-status.test.ts
+@@ -0,0 +1,324 @@
++import { describe, expect, it } from "vitest";
++import {
++  commandRow,
++  conversationRow,
++  fileReadRow,
++  systemRow,
++  toolRow,
++  turnRow,
++} from "@/test/fixtures/thread-timeline-rows";
++import {
++  deriveActiveTurnStatus,
++  formatTurnStepCounts,
++} from "./active-turn-status";
++
++describe("deriveActiveTurnStatus", () => {
++  it("surfaces a pending command buried above an interim assistant message", () => {
++    const status = deriveActiveTurnStatus({
++      activeThinking: null,
++      timelineRows: [
++        conversationRow({
++          id: "u1",
++          role: "user",
++          text: "Run POC-3",
++          seq: 1,
++          createdAt: 10_000,
++          startedAt: 10_000,
++        }),
++        commandRow({
++          id: "cmd-done",
++          command: "kubectl get ng",
++          status: "completed",
++          seq: 2,
++          startedAt: 11_000,
++          createdAt: 11_000,
++          durationMs: 2_000,
++        }),
++        commandRow({
++          id: "cmd-running",
++          command:
++            "ssh -o StrictHostKeyChecking=no ubuntu@192.0.2.10 'kubectl get pods -w'",
++          status: "pending",
++          output: "tick 1\ntick 2\nWaiting for Ready...",
++          seq: 3,
++          startedAt: 15_000,
++          createdAt: 15_000,
++        }),
++        systemRow({
++          id: "reason-1",
++          systemKind: "operation",
++          operationKind: "reasoning",
++          title: "Thought",
++          detail: "Approving node operation",
++          status: "completed",
++          seq: 4,
++          startedAt: 20_000,
++          createdAt: 20_000,
++          completedAt: 21_000,
++        }),
++        conversationRow({
++          id: "a1",
++          role: "assistant",
++          text: "POC-3 is running, waiting for tofu apply...",
++          seq: 5,
++          startedAt: 22_000,
++          createdAt: 22_000,
++        }),
++      ],
++    });
++
++    expect(status.phase).toBe("running-work");
++    expect(status.headerText).toMatch(
++      /^Running ssh -o StrictHostKeyChecking=no/,
++    );
++    expect(status.durationStartedAt).toBe(15_000);
++    expect(status.turnStartedAt).toBe(10_000);
++    expect(status.hasExpandableDetails).toBe(true);
++    expect(status.pendingItems).toHaveLength(1);
++    expect(status.pendingItems[0]).toMatchObject({
++      id: "cmd-running",
++      workKind: "command",
++      buriedAboveMessage: true,
++      startedAt: 15_000,
++      outputTail: "tick 1\ntick 2\nWaiting for Ready...",
++    });
++    expect(status.lastActivity).toEqual({
++      label: "Assistant message",
++      at: 22_000,
++    });
++    expect(status.stepCounts.commands).toBe(1);
++    expect(formatTurnStepCounts(status.stepCounts)).toBe("1 command");
++  });
++
++  it("summarizes multiple parallel pending items and uses the earliest start time", () => {
++    const status = deriveActiveTurnStatus({
++      activeThinking: null,
++      timelineRows: [
++        conversationRow({
++          id: "u1",
++          role: "user",
++          text: "Check everything",
++          seq: 1,
++          createdAt: 1_000,
++          startedAt: 1_000,
++        }),
++        commandRow({
++          id: "cmd-1",
++          command: "go test ./...",
++          status: "pending",
++          seq: 2,
++          startedAt: 5_000,
++          createdAt: 5_000,
++        }),
++        toolRow({
++          id: "tool-1",
++          toolName: "mcp_call_tool",
++          toolArgs: { server: "kaiten", tool: "list_cards" },
++          status: "pending",
++          seq: 3,
++          startedAt: 8_000,
++          createdAt: 8_000,
++        }),
++      ],
++    });
++
++    expect(status.phase).toBe("running-work");
++    expect(status.headerText).toBe("Running 1 command, 1 tool");
++    expect(status.durationStartedAt).toBe(5_000);
++    expect(status.pendingItems).toHaveLength(2);
++    expect(status.pendingItems[1]?.detail).toContain("server=kaiten");
++  });
++
++  it("ignores rows from earlier completed turns", () => {
++    const status = deriveActiveTurnStatus({
++      activeThinking: null,
++      timelineRows: [
++        turnRow({
++          id: "turn-old",
++          turnId: "turn-old",
++          status: "completed",
++          startedAt: 1_000,
++          createdAt: 1_000,
++          durationMs: 4_000,
++          children: [
++            commandRow({
++              id: "stale-cmd",
++              command: "old command",
++              status: "pending",
++              seq: 1,
++              startedAt: 2_000,
++              createdAt: 2_000,
++            }),
++          ],
++        }),
++        conversationRow({
++          id: "u2",
++          role: "user",
++          text: "Second question",
++          seq: 10,
++          startedAt: 20_000,
++          createdAt: 20_000,
++        }),
++      ],
++    });
++
++    expect(status.phase).toBe("waiting-start");
++    expect(status.headerText).toBe("Waiting for response…");
++    expect(status.pendingItems).toHaveLength(0);
++    expect(status.turnStartedAt).toBe(20_000);
++    expect(status.durationStartedAt).toBe(20_000);
++    expect(status.lastActivity).toEqual({
++      label: "Prompt sent",
++      at: 20_000,
++    });
++  });
++
++  it("distinguishes waiting-model after tool completion and continuing after assistant text", () => {
++    const afterTool = deriveActiveTurnStatus({
++      activeThinking: null,
++      timelineRows: [
++        conversationRow({
++          id: "u1",
++          role: "user",
++          text: "Inspect file",
++          seq: 1,
++          startedAt: 1_000,
++          createdAt: 1_000,
++        }),
++        fileReadRow({
++          id: "read-1",
++          path: "src/main.ts",
++          status: "completed",
++          seq: 2,
++          startedAt: 2_000,
++          createdAt: 2_000,
++          durationMs: 300,
++        }),
++      ],
++    });
++
++    expect(afterTool.phase).toBe("waiting-model");
++    expect(afterTool.headerText).toBe("Waiting for model…");
++    expect(afterTool.durationStartedAt).toBe(2_300);
++    expect(afterTool.lastActivity?.label).toBe("Read src/main.ts");
++    expect(afterTool.hasExpandableDetails).toBe(true);
++
++    const afterAssistant = deriveActiveTurnStatus({
++      activeThinking: null,
++      timelineRows: [
++        conversationRow({
++          id: "u1",
++          role: "user",
++          text: "Inspect file",
++          seq: 1,
++          startedAt: 1_000,
++          createdAt: 1_000,
++        }),
++        conversationRow({
++          id: "a1",
++          role: "assistant",
++          text: "Starting step 2...",
++          seq: 2,
++          startedAt: 4_000,
++          createdAt: 4_000,
++        }),
++      ],
++    });
++
++    expect(afterAssistant.phase).toBe("continuing");
++    expect(afterAssistant.headerText).toBe("Waiting for next step…");
++    expect(afterAssistant.durationStartedAt).toBe(4_000);
++  });
++
++  it("shows thinking heading when reasoning streams and honors explicitLabel above everything", () => {
++    const thinking = deriveActiveTurnStatus({
++      activeThinking: {
++        id: "r1",
++        text: "**Checking cluster state**\n\nInspecting nodes.",
++        startedAt: 5_000,
++        updatedAt: 6_000,
++      },
++      timelineRows: [
++        conversationRow({
++          id: "u1",
++          role: "user",
++          text: "Check",
++          seq: 1,
++          startedAt: 1_000,
++          createdAt: 1_000,
++        }),
++      ],
++    });
++
++    expect(thinking.phase).toBe("thinking");
++    expect(thinking.headerText).toBe("Checking cluster state");
++    expect(thinking.durationStartedAt).toBe(5_000);
++    expect(thinking.hasExpandableDetails).toBe(true);
++
++    const explicit = deriveActiveTurnStatus({
++      activeThinking: {
++        id: "r1",
++        text: "**Checking cluster state**",
++        startedAt: 5_000,
++        updatedAt: 6_000,
++      },
++      explicitLabel: "Compacting context…",
++      timelineRows: [
++        commandRow({
++          id: "cmd-1",
++          command: "sleep 60",
++          status: "pending",
++          seq: 2,
++          startedAt: 4_000,
++          createdAt: 4_000,
++        }),
++      ],
++    });
++
++    expect(explicit.phase).toBe("explicit");
++    expect(explicit.headerText).toBe("Compacting context…");
++    expect(explicit.hasExpandableDetails).toBe(false);
++  });
++
++  it("does not let trailing pending user steer rows reset the active turn anchor", () => {
++    const status = deriveActiveTurnStatus({
++      activeThinking: null,
++      timelineRows: [
++        conversationRow({
++          id: "u1",
++          role: "user",
++          text: "Start work",
++          seq: 1,
++          startedAt: 10_000,
++          createdAt: 10_000,
++        }),
++        commandRow({
++          id: "cmd-1",
++          command: "npm test",
++          status: "pending",
++          seq: 2,
++          startedAt: 12_000,
++          createdAt: 12_000,
++        }),
++        conversationRow({
++          id: "steer-1",
++          role: "user",
++          text: "Also check lint",
++          seq: 3,
++          startedAt: 15_000,
++          createdAt: 15_000,
++          turnRequest: {
++            isGrouped: false,
++            kind: "steer",
++            status: "pending",
++          },
++        }),
++      ],
++    });
++
++    expect(status.phase).toBe("running-work");
++    expect(status.turnStartedAt).toBe(10_000);
++    expect(status.pendingItems).toHaveLength(1);
++    expect(status.pendingItems[0]?.id).toBe("cmd-1");
++  });
++});
+diff --git a/apps/app/src/components/thread/timeline/active-turn-status.ts b/apps/app/src/components/thread/timeline/active-turn-status.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7070a9d24650e80cf1a880ac859de1f27aebe4cf
+--- /dev/null
++++ b/apps/app/src/components/thread/timeline/active-turn-status.ts
+@@ -0,0 +1,705 @@
++import type { ActiveThinking } from "@bb/domain";
++import type { TimelineRow, TimelineWorkRow } from "@bb/server-contract";
++import type { IconName } from "@bb/shared-ui/icon";
++import { assertNever, extractThinkingStatusLine } from "@bb/thread-view";
++
++export interface ActiveTurnPendingItem {
++  id: string;
++  workKind: TimelineWorkRow["workKind"];
++  glyph: IconName;
++  title: string;
++  detail: string | null;
++  outputTail: string | null;
++  startedAt: number;
++  buriedAboveMessage: boolean;
++}
++
++export interface ActiveTurnLastActivity {
++  label: string;
++  at: number;
++}
++
++export interface ActiveTurnStepCounts {
++  commands: number;
++  fileReads: number;
++  fileChanges: number;
++  searches: number;
++  tools: number;
++  delegations: number;
++  other: number;
++}
++
++export type ActiveTurnPhase =
++  | "explicit"
++  | "running-work"
++  | "thinking"
++  | "waiting-model"
++  | "waiting-start"
++  | "continuing";
++
++export interface ActiveTurnStatus {
++  phase: ActiveTurnPhase;
++  headerText: string;
++  durationStartedAt: number | null;
++  turnStartedAt: number | null;
++  lastActivity: ActiveTurnLastActivity | null;
++  pendingItems: readonly ActiveTurnPendingItem[];
++  thinkingHeading: string | null;
++  thinkingText: string | null;
++  thinkingId: string | null;
++  stepCounts: ActiveTurnStepCounts;
++  completedStepCount: number;
++  hasExpandableDetails: boolean;
++}
++
++export interface DeriveActiveTurnStatusArgs {
++  timelineRows: readonly TimelineRow[];
++  activeThinking: ActiveThinking | null;
++  explicitLabel?: string;
++}
++
++const MAX_HEADER_DETAIL_CHARS = 72;
++const MAX_ITEM_DETAIL_CHARS = 240;
++const MAX_OUTPUT_TAIL_LINES = 5;
++const MAX_OUTPUT_TAIL_LINE_CHARS = 180;
++
++function collapseWhitespace(value: string): string {
++  return value.replace(/\s+/gu, " ").trim();
++}
++
++function truncateText(value: string, maxChars: number): string {
++  if (value.length <= maxChars) return value;
++  return `${value.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
++}
++
++function compactSingleLine(
++  value: string | null | undefined,
++  maxChars: number,
++): string | null {
++  if (!value) return null;
++  const collapsed = collapseWhitespace(value);
++  if (collapsed.length === 0) return null;
++  return truncateText(collapsed, maxChars);
++}
++
++function extractOutputTail(output: string | null | undefined): string | null {
++  if (!output) return null;
++  const lines = output
++    .replace(/\r\n/gu, "\n")
++    .replace(/\r/gu, "\n")
++    .split("\n")
++    .map((line) => line.trimEnd())
++    .filter((line) => line.trim().length > 0);
++  if (lines.length === 0) return null;
++  return lines
++    .slice(-MAX_OUTPUT_TAIL_LINES)
++    .map((line) => truncateText(line, MAX_OUTPUT_TAIL_LINE_CHARS))
++    .join("\n");
++}
++
++function formatToolArgsPreview(
++  args: Record<string, unknown> | null | undefined,
++): string | null {
++  if (!args) return null;
++  const entries = Object.entries(args);
++  if (entries.length === 0) return null;
++  const parts: string[] = [];
++  for (const [key, val] of entries.slice(0, 3)) {
++    if (val === undefined || val === null) continue;
++    let formatted: string;
++    if (typeof val === "string") {
++      formatted = truncateText(collapseWhitespace(val), 60);
++    } else if (typeof val === "number" || typeof val === "boolean") {
++      formatted = String(val);
++    } else {
++      formatted = truncateText(JSON.stringify(val), 60);
++    }
++    if (formatted.length > 0) {
++      parts.push(`${key}=${formatted}`);
++    }
++  }
++  return parts.length > 0
++    ? truncateText(parts.join(" "), MAX_ITEM_DETAIL_CHARS)
++    : null;
++}
++
++function isPendingUserSteerRow(row: TimelineRow): boolean {
++  return (
++    row.kind === "conversation" &&
++    row.role === "user" &&
++    row.turnRequest.status === "pending"
++  );
++}
++
++function isPendingStopRow(row: TimelineRow): boolean {
++  return row.kind === "system" && row.id.endsWith(":pending-stop");
++}
++
++function isInteractiveWorkRow(row: TimelineWorkRow): boolean {
++  return (
++    row.workKind === "approval" ||
++    row.workKind === "question" ||
++    row.workKind === "form"
++  );
++}
++
++function extractActiveTurnSlice(timelineRows: readonly TimelineRow[]): {
++  turnStartedAt: number | null;
++  rows: TimelineRow[];
++  hasUserPrompt: boolean;
++} {
++  let end = timelineRows.length;
++  while (end > 0) {
++    const candidate = timelineRows[end - 1];
++    if (candidate && isPendingUserSteerRow(candidate)) {
++      end -= 1;
++    } else {
++      break;
++    }
++  }
++
++  let anchorIdx = -1;
++  let turnStartedAt: number | null = null;
++  let hasUserPrompt = false;
++
++  for (let i = end - 1; i >= 0; i -= 1) {
++    const row = timelineRows[i];
++    if (!row) continue;
++    if (row.kind === "conversation" && row.role === "user") {
++      anchorIdx = i;
++      turnStartedAt = row.createdAt;
++      hasUserPrompt = true;
++      break;
++    }
++    if (row.kind === "turn") {
++      if (row.status === "pending") {
++        const children = (row.children ?? []).filter(
++          (child) => !isPendingStopRow(child) && !isPendingUserSteerRow(child),
++        );
++        return {
++          turnStartedAt: row.startedAt,
++          rows: children,
++          hasUserPrompt: false,
++        };
++      }
++      anchorIdx = i;
++      break;
++    }
++  }
++
++  const slice: TimelineRow[] = [];
++  for (let i = anchorIdx + 1; i < end; i += 1) {
++    const row = timelineRows[i];
++    if (!row || isPendingStopRow(row) || isPendingUserSteerRow(row)) continue;
++    if (row.kind === "turn") {
++      if (row.status === "pending" && row.children) {
++        for (const child of row.children) {
++          if (!isPendingStopRow(child) && !isPendingUserSteerRow(child)) {
++            slice.push(child);
++          }
++        }
++      }
++      continue;
++    }
++    slice.push(row);
++  }
++
++  if (turnStartedAt === null && slice.length > 0) {
++    turnStartedAt = slice[0]!.startedAt;
++  }
++
++  return { turnStartedAt, rows: slice, hasUserPrompt };
++}
++
++function glyphForWorkRow(row: TimelineWorkRow): IconName {
++  switch (row.workKind) {
++    case "command":
++      return "Terminal";
++    case "tool":
++      return "Zap";
++    case "file-read":
++      return "FileText";
++    case "file-change":
++      return "EditFile";
++    case "search":
++      return "Search";
++    case "web-search":
++    case "web-fetch":
++      return "Globe";
++    case "image-view":
++      return "Eye";
++    case "image-generation":
++      return "Palette";
++    case "plan-steps":
++      return "ListTodo";
++    case "extension":
++      return "Puzzle";
++    case "delegation":
++      return "UserRoundPlus";
++    case "workflow":
++      return "Terminal";
++    case "approval":
++      return "Lock";
++    case "question":
++    case "form":
++      return "CircleQuestion";
++    default:
++      return assertNever(row);
++  }
++}
++
++function describePendingWorkRow(
++  row: TimelineWorkRow,
++  buriedAboveMessage: boolean,
++): ActiveTurnPendingItem {
++  const glyph = glyphForWorkRow(row);
++  let title = "Running task";
++  let detail: string | null = null;
++  let outputTail: string | null = null;
++
++  switch (row.workKind) {
++    case "command": {
++      const desc = compactSingleLine(row.description, 100);
++      title = desc ?? "Running command";
++      detail = compactSingleLine(row.command, MAX_ITEM_DETAIL_CHARS);
++      outputTail = extractOutputTail(row.output);
++      break;
++    }
++    case "tool": {
++      const customPending = compactSingleLine(
++        row.presentation?.label?.pending,
++        100,
++      );
++      title = customPending ?? `Running ${row.toolName}`;
++      detail =
++        compactSingleLine(row.presentation?.title, MAX_ITEM_DETAIL_CHARS) ??
++        formatToolArgsPreview(row.toolArgs);
++      outputTail = extractOutputTail(row.output);
++      break;
++    }
++    case "workflow": {
++      const desc = compactSingleLine(row.description, 100);
++      title = row.workflowName
++        ? `Running workflow ${row.workflowName}`
++        : (desc ?? "Running background task");
++      detail = compactSingleLine(
++        row.script?.currentCall ??
++          row.script?.lastNotice ??
++          row.summary ??
++          (row.workflowName ? row.description : null),
++        MAX_ITEM_DETAIL_CHARS,
++      );
++      outputTail = extractOutputTail(row.script?.outputTail);
++      break;
++    }
++    case "delegation": {
++      const desc = compactSingleLine(row.description, 100);
++      title = desc ? `Subagent: ${desc}` : "Running subagent";
++      detail = formatToolArgsPreview(row.toolArgs);
++      outputTail = extractOutputTail(row.output);
++      break;
++    }
++    case "file-read":
++      title = "Reading file";
++      detail = compactSingleLine(row.path, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "file-change":
++      title = "Editing file";
++      detail = compactSingleLine(row.change.path, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "search":
++      title = "Searching";
++      detail = compactSingleLine(row.query || row.path, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "web-search":
++      title = "Searching web";
++      detail = compactSingleLine(row.queries[0], MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "web-fetch":
++      title = "Fetching page";
++      detail = compactSingleLine(row.url, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "image-generation":
++      title = "Generating image";
++      detail = compactSingleLine(row.prompt, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "image-view":
++      title = "Viewing image";
++      detail = compactSingleLine(row.path, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "plan-steps":
++      title = "Updating plan";
++      detail = compactSingleLine(row.explanation, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "extension":
++      title =
++        compactSingleLine(row.presentation.label?.pending, 100) ??
++        "Running plugin step";
++      detail = compactSingleLine(row.presentation.title, MAX_ITEM_DETAIL_CHARS);
++      break;
++    case "approval":
++    case "question":
++    case "form":
++      title = "Waiting for input";
++      break;
++    default:
++      return assertNever(row);
++  }
++
++  return {
++    id: row.id,
++    workKind: row.workKind,
++    glyph,
++    title,
++    detail,
++    outputTail,
++    startedAt: row.startedAt,
++    buriedAboveMessage,
++  };
++}
++
++function rowTimestamp(row: TimelineRow): number {
++  if (row.kind === "work") {
++    if ("completedAt" in row && row.completedAt !== null) {
++      return row.completedAt;
++    }
++    return Math.max(row.createdAt, row.startedAt);
++  }
++  if (row.kind === "system") {
++    if ("completedAt" in row && row.completedAt !== null) {
++      return row.completedAt;
++    }
++    return Math.max(row.createdAt, row.startedAt);
++  }
++  return Math.max(row.createdAt, row.startedAt);
++}
++
++function describeCompletedRowLabel(row: TimelineRow): string | null {
++  if (row.kind === "conversation") {
++    return row.role === "assistant" ? "Assistant message" : "User message";
++  }
++  if (row.kind === "system") {
++    if (row.systemKind === "operation" && row.operationKind === "reasoning") {
++      return extractThinkingStatusLine(row.detail) ?? "Thought";
++    }
++    return compactSingleLine(row.title, 80);
++  }
++  if (row.kind !== "work") return null;
++
++  switch (row.workKind) {
++    case "command": {
++      const desc = compactSingleLine(row.description, 60);
++      if (desc) return `Ran ${desc}`;
++      const cmd = compactSingleLine(row.command, 56);
++      return cmd ? `Ran ${cmd}` : "Ran command";
++    }
++    case "tool": {
++      const custom = compactSingleLine(row.presentation?.label?.completed, 60);
++      return custom ?? `Ran ${row.toolName}`;
++    }
++    case "file-read": {
++      const path = compactSingleLine(row.path, 60);
++      return path ? `Read ${path}` : "Read file";
++    }
++    case "file-change": {
++      const path = compactSingleLine(row.change.path, 60);
++      return path ? `Edited ${path}` : "Edited file";
++    }
++    case "search": {
++      const q = compactSingleLine(row.query || row.path, 50);
++      return q ? `Searched ${q}` : "Searched files";
++    }
++    case "web-search":
++      return "Searched web";
++    case "web-fetch":
++      return "Fetched page";
++    case "image-generation":
++      return "Generated image";
++    case "image-view":
++      return "Viewed image";
++    case "plan-steps":
++      return "Updated plan";
++    case "extension":
++      return (
++        compactSingleLine(row.presentation.label?.completed, 60) ??
++        "Ran plugin step"
++      );
++    case "delegation":
++      return row.description
++        ? `Subagent: ${truncateText(collapseWhitespace(row.description), 50)}`
++        : "Subagent finished";
++    case "workflow":
++      return row.workflowName
++        ? `Workflow ${row.workflowName}`
++        : (compactSingleLine(row.description, 60) ?? "Background task");
++    case "approval":
++    case "question":
++    case "form":
++      return null;
++    default:
++      return assertNever(row);
++  }
++}
++
++function plural(
++  count: number,
++  singular: string,
++  pluralForm = `${singular}s`,
++): string {
++  return `${count} ${count === 1 ? singular : pluralForm}`;
++}
++
++function headerForPendingItems(
++  items: readonly ActiveTurnPendingItem[],
++): string {
++  if (items.length === 1) {
++    const item = items[0]!;
++    if (
++      item.workKind === "command" &&
++      item.title === "Running command" &&
++      item.detail
++    ) {
++      return `Running ${truncateText(item.detail, MAX_HEADER_DETAIL_CHARS)}`;
++    }
++    if (
++      (item.workKind === "file-read" ||
++        item.workKind === "file-change" ||
++        item.workKind === "search" ||
++        item.workKind === "web-search" ||
++        item.workKind === "web-fetch") &&
++      item.detail
++    ) {
++      const verb =
++        item.workKind === "file-read"
++          ? "Reading"
++          : item.workKind === "file-change"
++            ? "Editing"
++            : item.workKind === "search"
++              ? "Searching"
++              : item.workKind === "web-search"
++                ? "Searching web:"
++                : "Fetching";
++      return `${verb} ${truncateText(item.detail, MAX_HEADER_DETAIL_CHARS)}`;
++    }
++    return truncateText(item.title, MAX_HEADER_DETAIL_CHARS + 12);
++  }
++
++  let commands = 0;
++  let tools = 0;
++  let subagents = 0;
++  let backgroundTasks = 0;
++  let other = 0;
++
++  for (const item of items) {
++    if (item.workKind === "command") commands += 1;
++    else if (item.workKind === "tool") tools += 1;
++    else if (item.workKind === "delegation") subagents += 1;
++    else if (item.workKind === "workflow") backgroundTasks += 1;
++    else other += 1;
++  }
++
++  const parts: string[] = [];
++  if (commands > 0) parts.push(plural(commands, "command"));
++  if (tools > 0) parts.push(plural(tools, "tool"));
++  if (subagents > 0) parts.push(plural(subagents, "subagent"));
++  if (backgroundTasks > 0) parts.push(plural(backgroundTasks, "task"));
++  if (other > 0) parts.push(plural(other, "action"));
++
++  return `Running ${parts.slice(0, 2).join(", ")}${parts.length > 2 ? "…" : ""}`;
++}
++
++export function formatTurnStepCounts(
++  counts: ActiveTurnStepCounts,
++): string | null {
++  const parts: string[] = [];
++  if (counts.commands > 0) parts.push(plural(counts.commands, "command"));
++  if (counts.fileReads > 0) parts.push(plural(counts.fileReads, "read"));
++  if (counts.fileChanges > 0) parts.push(plural(counts.fileChanges, "edit"));
++  if (counts.searches > 0)
++    parts.push(plural(counts.searches, "search", "searches"));
++  if (counts.tools > 0) parts.push(plural(counts.tools, "tool"));
++  if (counts.delegations > 0)
++    parts.push(plural(counts.delegations, "subagent"));
++  if (counts.other > 0) parts.push(plural(counts.other, "step"));
++  return parts.length > 0 ? parts.join(" · ") : null;
++}
++
++export function deriveActiveTurnStatus({
++  timelineRows,
++  activeThinking,
++  explicitLabel,
++}: DeriveActiveTurnStatusArgs): ActiveTurnStatus {
++  const emptyCounts: ActiveTurnStepCounts = {
++    commands: 0,
++    fileReads: 0,
++    fileChanges: 0,
++    searches: 0,
++    tools: 0,
++    delegations: 0,
++    other: 0,
++  };
++
++  if (explicitLabel !== undefined) {
++    return {
++      phase: "explicit",
++      headerText: explicitLabel,
++      durationStartedAt: null,
++      turnStartedAt: null,
++      lastActivity: null,
++      pendingItems: [],
++      thinkingHeading: null,
++      thinkingText: null,
++      thinkingId: null,
++      stepCounts: emptyCounts,
++      completedStepCount: 0,
++      hasExpandableDetails: false,
++    };
++  }
++
++  const { turnStartedAt, rows, hasUserPrompt } =
++    extractActiveTurnSlice(timelineRows);
++
++  let lastAssistantIdx = -1;
++  for (let i = rows.length - 1; i >= 0; i -= 1) {
++    const row = rows[i];
++    if (row?.kind === "conversation" && row.role === "assistant") {
++      lastAssistantIdx = i;
++      break;
++    }
++  }
++
++  const pendingItems: ActiveTurnPendingItem[] = [];
++  const stepCounts: ActiveTurnStepCounts = { ...emptyCounts };
++  let completedStepCount = 0;
++
++  for (let i = 0; i < rows.length; i += 1) {
++    const row = rows[i];
++    if (!row || row.kind !== "work" || isInteractiveWorkRow(row)) continue;
++    if (row.status === "pending") {
++      pendingItems.push(describePendingWorkRow(row, i < lastAssistantIdx));
++      continue;
++    }
++    completedStepCount += 1;
++    switch (row.workKind) {
++      case "command":
++        stepCounts.commands += 1;
++        break;
++      case "file-read":
++        stepCounts.fileReads += 1;
++        break;
++      case "file-change":
++        stepCounts.fileChanges += 1;
++        break;
++      case "search":
++      case "web-search":
++        stepCounts.searches += 1;
++        break;
++      case "tool":
++        stepCounts.tools += 1;
++        break;
++      case "delegation":
++        stepCounts.delegations += 1;
++        break;
++      default:
++        stepCounts.other += 1;
++        break;
++    }
++  }
++
++  let lastActivity: ActiveTurnLastActivity | null = null;
++  for (let i = rows.length - 1; i >= 0; i -= 1) {
++    const row = rows[i];
++    if (!row) continue;
++    if (row.kind === "work" && row.status === "pending") continue;
++    const label = describeCompletedRowLabel(row);
++    if (label) {
++      lastActivity = { label, at: rowTimestamp(row) };
++      break;
++    }
++  }
++  if (lastActivity === null && hasUserPrompt && turnStartedAt !== null) {
++    lastActivity = { label: "Prompt sent", at: turnStartedAt };
++  }
++
++  const thinkingText = activeThinking?.text.trim() ? activeThinking.text : null;
++  const thinkingHeading = extractThinkingStatusLine(thinkingText);
++  const thinkingId = activeThinking?.id ?? null;
++
++  if (pendingItems.length > 0) {
++    let earliestStartedAt = pendingItems[0]!.startedAt;
++    for (const item of pendingItems) {
++      if (item.startedAt < earliestStartedAt) {
++        earliestStartedAt = item.startedAt;
++      }
++    }
++    return {
++      phase: "running-work",
++      headerText: headerForPendingItems(pendingItems),
++      durationStartedAt: earliestStartedAt,
++      turnStartedAt,
++      lastActivity,
++      pendingItems,
++      thinkingHeading,
++      thinkingText,
++      thinkingId,
++      stepCounts,
++      completedStepCount,
++      hasExpandableDetails: true,
++    };
++  }
++
++  if (activeThinking !== null) {
++    return {
++      phase: "thinking",
++      headerText: thinkingHeading ?? "Thinking…",
++      durationStartedAt: activeThinking.startedAt,
++      turnStartedAt,
++      lastActivity,
++      pendingItems: [],
++      thinkingHeading,
++      thinkingText,
++      thinkingId,
++      stepCounts,
++      completedStepCount,
++      hasExpandableDetails:
++        thinkingText !== null ||
++        turnStartedAt !== null ||
++        lastActivity !== null,
++    };
++  }
++
++  const lastRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
++  let phase: ActiveTurnPhase;
++  let headerText: string;
++  let durationStartedAt: number | null;
++
++  if (!lastRow) {
++    phase = "waiting-start";
++    headerText = "Waiting for response…";
++    durationStartedAt = turnStartedAt;
++  } else if (lastRow.kind === "conversation" && lastRow.role === "assistant") {
++    phase = "continuing";
++    headerText = "Waiting for next step…";
++    durationStartedAt = rowTimestamp(lastRow);
++  } else {
++    phase = "waiting-model";
++    headerText = "Waiting for model…";
++    durationStartedAt = rowTimestamp(lastRow);
++  }
++
++  return {
++    phase,
++    headerText,
++    durationStartedAt,
++    turnStartedAt,
++    lastActivity,
++    pendingItems: [],
++    thinkingHeading: null,
++    thinkingText: null,
++    thinkingId: null,
++    stepCounts,
++    completedStepCount,
++    hasExpandableDetails:
++      turnStartedAt !== null || lastActivity !== null || completedStepCount > 0,
++  };
++}
+diff --git a/packages/thread-view/src/timeline-row-title.ts b/packages/thread-view/src/timeline-row-title.ts
+index d7a37e663dfee640dcde1549f5cd0e159b02e5db..656c6a2f978ab44c23323a83c4fabdc7312e4172 100644
+--- a/packages/thread-view/src/timeline-row-title.ts
++++ b/packages/thread-view/src/timeline-row-title.ts
+@@ -1548,7 +1548,7 @@ function mapWorkTitle(
+         return assertNever(row);
+     }
+   })();
+-  if (options.workStyle === "default") {
++  if (options.workStyle === "default" || row.status === "pending") {
+     return title;
+   }
+   return {
+@@ -1557,12 +1557,30 @@ function mapWorkTitle(
+   };
+ }
+ 
++function earliestPendingWorkStartedAt(
++  pendingWork: readonly TimelineViewWorkRow[],
++): number | null {
++  let earliest: number | null = null;
++  for (const child of pendingWork) {
++    if (earliest === null || child.startedAt < earliest) {
++      earliest = child.startedAt;
++    }
++  }
++  return earliest;
++}
++
+ function mapWorkSummaryTitle(
+   row: TimelineWorkSummaryRow,
+   options: BuildTimelineRowTitleOptions,
+ ): TimelineTitle {
++  const pendingWork = row.children.filter(
++    (child): child is TimelineViewWorkRow =>
++      child.kind === "work" && child.status === "pending",
++  );
++  const hasPendingWork = pendingWork.length > 0;
+   const isActive =
+-    row.kind === "bundle-summary" && options.isActiveLatestBundle === true;
++    (row.kind === "bundle-summary" && options.isActiveLatestBundle === true) ||
++    hasPendingWork;
+   const current =
+     isActive && row.kind === "bundle-summary" && row.rollUp === true
+       ? currentRollUpChild(row)
+@@ -1581,12 +1599,36 @@ function mapWorkSummaryTitle(
+   if (current !== null) {
+     return mapWorkTitle(current, { ...options, workStyle: "default" });
+   }
+-  const { verb, rest } = buildTimelineWorkSummaryLabelParts(row, {
+-    active: isActive,
+-  });
+-  const decorations = filterNull([summaryStatusDecoration(row)]);
++  const summaryRowForLabel =
++    options.summaryStyle === "background" && hasPendingWork
++      ? { ...row, children: pendingWork }
++      : row;
++  const { verb, rest } = buildTimelineWorkSummaryLabelParts(
++    summaryRowForLabel,
++    {
++      active: isActive,
++    },
++  );
++  const pendingStartedAt = hasPendingWork
++    ? earliestPendingWorkStartedAt(pendingWork)
++    : null;
++  const decorations = filterNull([
++    pendingStartedAt !== null
++      ? durationDecoration(pendingStartedAt, null)
++      : null,
++    summaryStatusDecoration(row),
++  ]);
+   if (options.summaryStyle === "background") {
+     const labelText = rest.length === 0 ? verb : `${verb} ${rest}`;
++    if (hasPendingWork) {
++      return makeTitle({
++        segments: [
++          segment(labelText, { em: false, shimmer: true, truncate: true }),
++        ],
++        decorations,
++        tone: "default",
++      });
++    }
+     return makeTitle({
+       segments: [segment(labelText, { em: false, truncate: true })],
+       decorations,
+diff --git a/packages/thread-view/test/step-summary-pending.test.ts b/packages/thread-view/test/step-summary-pending.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0614206174bfa1f583a7098d164309d321a1adba
+--- /dev/null
++++ b/packages/thread-view/test/step-summary-pending.test.ts
+@@ -0,0 +1,187 @@
++import { describe, expect, it } from "vitest";
++import type {
++  TimelineCommandWorkRow,
++  TimelineFileReadWorkRow,
++  TimelineRowBase,
++  TimelineSystemRow,
++} from "@bb/server-contract";
++import {
++  buildTimelineRowTitle,
++  buildTimelineViewRows,
++  type BuildTimelineRowTitleOptions,
++  type TimelineViewWorkRow,
++} from "../src/index.js";
++
++function base(id: string, seq: number, startedAt: number): TimelineRowBase {
++  return {
++    id,
++    threadId: "thread-1",
++    turnId: "turn-1",
++    sourceSeqStart: seq,
++    sourceSeqEnd: seq,
++    startedAt,
++    createdAt: startedAt,
++  };
++}
++
++function commandRow(
++  id: string,
++  seq: number,
++  status: "pending" | "completed",
++  startedAt: number,
++): TimelineCommandWorkRow {
++  return {
++    ...base(id, seq, startedAt),
++    kind: "work",
++    workKind: "command",
++    status,
++    callId: id,
++    command: "ssh ubuntu@192.0.2.10 'kubectl get pods -w'",
++    description: null,
++    cwd: "/workspace",
++    source: null,
++    output: "",
++    exitCode: status === "completed" ? 0 : null,
++    completedAt: status === "completed" ? startedAt + 5_000 : null,
++    approvalStatus: null,
++    activityIntents: [],
++  };
++}
++
++function fileReadRow(
++  id: string,
++  seq: number,
++  startedAt: number,
++): TimelineFileReadWorkRow {
++  return {
++    ...base(id, seq, startedAt),
++    kind: "work",
++    workKind: "file-read",
++    status: "completed",
++    callId: id,
++    path: "src/app.ts",
++    cmd: null,
++    completedAt: startedAt + 200,
++  };
++}
++
++function completedReasoningRow(
++  id: string,
++  seq: number,
++  startedAt: number,
++): TimelineSystemRow {
++  return {
++    ...base(id, seq, startedAt),
++    kind: "system",
++    systemKind: "operation",
++    operationKind: "reasoning",
++    title: "Thought",
++    detail: "Waiting for terraform apply",
++    status: "completed",
++    completedAt: startedAt + 1_000,
++  };
++}
++
++const STEP_SUMMARY_OPTIONS: BuildTimelineRowTitleOptions = {
++  summaryStyle: "background",
++  workStyle: "default",
++  isActiveLatestBundle: false,
++};
++
++describe("step-summary with pending work", () => {
++  it("renders present-tense active title with shimmer and live duration when a pending command is closed before an assistant message", () => {
++    const viewRows = buildTimelineViewRows([
++      commandRow("cmd-1", 1, "pending", 10_000),
++      completedReasoningRow("reason-1", 2, 11_000),
++      {
++        ...base("assistant-1", 3, 12_000),
++        kind: "conversation",
++        role: "assistant",
++        messageSeq: 3,
++        text: "POC-3 is running, waiting for tofu apply...",
++        attachments: null,
++        turnRequest: null,
++      },
++    ]);
++
++    const stepSummary = viewRows.find((row) => row.kind === "step-summary");
++    expect(stepSummary).toBeDefined();
++    const title = buildTimelineRowTitle(stepSummary!, STEP_SUMMARY_OPTIONS);
++
++    expect(title.plain).toBe("Running 1 command");
++    expect(title.tone).toBe("default");
++    expect(title.segments.some((seg) => seg.shimmer)).toBe(true);
++    expect(title.decorations).toContainEqual({
++      kind: "duration",
++      startedAt: 10_000,
++      completedAt: null,
++      em: false,
++    });
++  });
++
++  it("summarizes only still-pending work in a mixed step-summary and reverts to past-tense once completed", () => {
++    const pendingViewRows = buildTimelineViewRows([
++      fileReadRow("read-1", 1, 1_000),
++      commandRow("cmd-1", 2, "pending", 5_000),
++      {
++        ...base("assistant-1", 3, 8_000),
++        kind: "conversation",
++        role: "assistant",
++        messageSeq: 3,
++        text: "Still running...",
++        attachments: null,
++        turnRequest: null,
++      },
++    ]);
++
++    const pendingSummary = pendingViewRows.find(
++      (row) => row.kind === "step-summary",
++    );
++    expect(pendingSummary).toBeDefined();
++    const pendingTitle = buildTimelineRowTitle(
++      pendingSummary!,
++      STEP_SUMMARY_OPTIONS,
++    );
++    expect(pendingTitle.plain).toBe("Running 1 command");
++    expect(pendingTitle.tone).toBe("default");
++
++    const completedViewRows = buildTimelineViewRows([
++      fileReadRow("read-1", 1, 1_000),
++      commandRow("cmd-1", 2, "completed", 5_000),
++      {
++        ...base("assistant-1", 3, 12_000),
++        kind: "conversation",
++        role: "assistant",
++        messageSeq: 3,
++        text: "Done.",
++        attachments: null,
++        turnRequest: null,
++      },
++    ]);
++
++    const completedSummary = completedViewRows.find(
++      (row) => row.kind === "step-summary",
++    );
++    expect(completedSummary).toBeDefined();
++    const completedTitle = buildTimelineRowTitle(
++      completedSummary!,
++      STEP_SUMMARY_OPTIONS,
++    );
++    expect(completedTitle.plain).toBe("Explored 1 file, ran 1 command");
++    expect(completedTitle.tone).toBe("summary");
++    expect(completedTitle.segments.every((seg) => !seg.shimmer)).toBe(true);
++  });
++
++  it("keeps default tone on a single pending work row closed before an assistant message", () => {
++    const row: TimelineViewWorkRow = {
++      ...commandRow("cmd-solo", 1, "pending", 20_000),
++      inClosedStep: true,
++    };
++
++    const title = buildTimelineRowTitle(row, {
++      summaryStyle: "bundle",
++      workStyle: "summary",
++    });
++    expect(title.tone).toBe("default");
++  });
++});

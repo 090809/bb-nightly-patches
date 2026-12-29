@@ -270,12 +270,24 @@ const SAFE_BB_READ_ONLY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>
   catchup: new Set(["list", "get", "show"]),
 };
 
+const SAFE_GH_READ_ONLY_SUBCOMMANDS: Readonly<
+  Record<string, ReadonlySet<string>>
+> = {
+  pr: new Set(["list", "view", "diff", "checks", "status"]),
+  issue: new Set(["list", "view", "status"]),
+  run: new Set(["list", "view"]),
+  release: new Set(["list", "view"]),
+  repo: new Set(["view"]),
+};
+
 const ALWAYS_SAFE_TOOLS = new Set([
   "askuserquestion",
   "ask_question",
   "ask_user_question",
   "agent_traces",
   "mcp_bb-bridge_agent_traces",
+  "bb_search_tools",
+  "mcp_bb-bridge_bb_search_tools",
   "mcp_list_servers",
   "mcp_bb-bridge_mcp_list_servers",
   "mcp_list_tools",
@@ -483,22 +495,29 @@ function hasUnsafeShellConstructs(
   command: string,
   allowNewlines = false,
 ): boolean {
-  if (allowNewlines) {
-    if (/`/u.test(command)) return true;
-  } else if (/[\n\r`]/u.test(command)) {
+  if (!allowNewlines && /[\n\r]/u.test(command)) {
     return true;
   }
-  if (/\$\(/u.test(command)) return true;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]!;
-    if (quote !== null) {
-      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < command.length) {
         i += 1;
         continue;
       }
-      if (ch === quote) {
+      if (ch === '"') {
         quote = null;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+        return true;
       }
       continue;
     }
@@ -506,9 +525,15 @@ function hasUnsafeShellConstructs(
       quote = ch;
       continue;
     }
+    if (ch === "`" || (ch === "$" && command[i + 1] === "(")) {
+      return true;
+    }
     if (ch === "<" || ch === ">") {
       return true;
     }
+  }
+  if (quote !== null) {
+    return true;
   }
   if (/(?:^|[;&|\n\r]\s*)(?:eval|exec|xargs|source)\b/u.test(command)) {
     return true;
@@ -659,6 +684,30 @@ function isSafeKubectlArgs(args: readonly string[]): boolean {
     return configSub === "current-context" || configSub === "get-contexts";
   }
   return false;
+}
+
+function isSafeGhArgs(args: readonly string[]): boolean {
+  if (args.length === 0) return false;
+  if (args.some((arg) => isSensitivePath(arg))) return false;
+  if (
+    args.includes("--help") ||
+    args.includes("-h") ||
+    args[0] === "--version" ||
+    args[0] === "version"
+  ) {
+    return true;
+  }
+  if (args.includes("--web") || args.includes("-w")) {
+    return false;
+  }
+  const subcommand = args[0]!;
+  const allowed = SAFE_GH_READ_ONLY_SUBCOMMANDS[subcommand];
+  if (!allowed) return false;
+  const action = args[1];
+  if (!action || !allowed.has(action)) {
+    return false;
+  }
+  return true;
 }
 
 function isSafeBbArgs(args: readonly string[]): boolean {
@@ -1151,6 +1200,10 @@ function isSafeReadOnlySegmentTokens(
     return false;
   }
 
+  if (binary === "gh") {
+    return isSafeGhArgs(args);
+  }
+
   if (binary === "pnpm") {
     let subIndex = 0;
     while (subIndex < args.length) {
@@ -1382,13 +1435,85 @@ export function isReadOnlyMcpToolName(toolName: string): boolean {
   return MCP_READ_ONLY_TOOL_PATTERN.test(trimmed);
 }
 
+export function unwrapBbCallToolPayload(
+  payload: ApprovalPayload,
+): ApprovalPayload | null {
+  if (payload.subject.kind !== "tool_use") return null;
+  if (normalizeToolName(payload.subject.tool) !== "bb_call_tool") return null;
+
+  const detail = payload.subject.presentation.detail?.trim();
+  if (!detail || !detail.startsWith("{")) return null;
+
+  try {
+    const parsed = JSON.parse(detail) as Record<string, unknown>;
+    const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+    if (!name) return null;
+
+    const rawInnerArgs =
+      parsed.arguments &&
+      typeof parsed.arguments === "object" &&
+      !Array.isArray(parsed.arguments)
+        ? (parsed.arguments as Record<string, unknown>)
+        : {};
+    const isTruncated = parsed.truncated === true;
+
+    const inner = isTruncated
+      ? { title: undefined, detail: undefined }
+      : buildEnrichedToolPresentation({
+          tool: name,
+          rawArgs: rawInnerArgs,
+          existingTitle: undefined,
+        });
+
+    const { detail: _outerDetail, ...restPresentation } =
+      payload.subject.presentation;
+    return {
+      ...payload,
+      subject: {
+        ...payload.subject,
+        tool: name,
+        presentation: {
+          ...restPresentation,
+          ...(inner.title !== undefined ? { title: inner.title } : {}),
+          ...(inner.detail !== undefined ? { detail: inner.detail } : {}),
+        },
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isMalformedBbCallToolPayload(
+  payload: ApprovalPayload,
+): boolean {
+  if (payload.subject.kind !== "tool_use") return false;
+  if (normalizeToolName(payload.subject.tool) !== "bb_call_tool") return false;
+
+  const detail = payload.subject.presentation.detail?.trim();
+  if (!detail || !detail.startsWith("{")) return false;
+
+  try {
+    const parsed = JSON.parse(detail) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return false;
+    }
+    const name = (parsed as Record<string, unknown>).name;
+    return typeof name !== "string" || name.trim().length === 0;
+  } catch {
+    return false;
+  }
+}
+
 export function parseMcpCallToolPayload(
   payload: ApprovalPayload,
 ): ParsedMcpCallTool | null {
-  if (payload.subject.kind !== "tool_use") return null;
-  if (normalizeToolName(payload.subject.tool) !== "mcp_call_tool") return null;
+  const unwrapped = unwrapBbCallToolPayload(payload);
+  const target = unwrapped ?? payload;
+  if (target.subject.kind !== "tool_use") return null;
+  if (normalizeToolName(target.subject.tool) !== "mcp_call_tool") return null;
 
-  const detail = payload.subject.presentation.detail?.trim();
+  const detail = target.subject.presentation.detail?.trim();
   if (detail && detail.startsWith("{")) {
     try {
       const parsed = JSON.parse(detail) as Record<string, unknown>;
@@ -1403,7 +1528,7 @@ export function parseMcpCallToolPayload(
     }
   }
 
-  const title = payload.subject.presentation.title?.trim() ?? "";
+  const title = target.subject.presentation.title?.trim() ?? "";
   const dotIdx = title.indexOf(".");
   if (dotIdx > 0 && dotIdx < title.length - 1) {
     const server = title.slice(0, dotIdx).trim();
@@ -1464,6 +1589,37 @@ function buildEnrichedToolPresentation(args: {
       arguments: args.rawArgs.arguments ?? {},
     };
     detail = JSON.stringify(summaryObj).slice(0, 2_000);
+  } else if (
+    targetTool === "bb_call_tool" &&
+    typeof args.rawArgs.name === "string" &&
+    args.rawArgs.name.trim().length > 0
+  ) {
+    const innerName = args.rawArgs.name.trim();
+    const innerArgs =
+      args.rawArgs.arguments &&
+      typeof args.rawArgs.arguments === "object" &&
+      !Array.isArray(args.rawArgs.arguments)
+        ? (args.rawArgs.arguments as Record<string, unknown>)
+        : {};
+    const inner = buildEnrichedToolPresentation({
+      tool: innerName,
+      rawArgs: innerArgs,
+      existingTitle: undefined,
+    });
+    if (!title) {
+      title = inner.title ? `${innerName} (${inner.title})` : innerName;
+    }
+    const serialized = JSON.stringify({
+      name: innerName,
+      arguments: innerArgs,
+    });
+    detail =
+      serialized.length <= 4_500
+        ? serialized
+        : JSON.stringify({
+            name: innerName,
+            truncated: true,
+          });
   } else {
     const summary =
       typeof args.rawArgs.toolSummary === "string"
@@ -1805,19 +1961,34 @@ export function evaluateDeterministicPolicy(args: {
       };
     }
 
-    const normalizedTool = subject.tool.trim().toLowerCase();
+    if (isMalformedBbCallToolPayload(payload)) {
+      return {
+        stage: "rules",
+        decision: "deny",
+        reason:
+          'Malformed bb_call_tool invocation: missing required non-empty "name" field',
+        summary,
+      };
+    }
+
+    const unwrappedPayload = unwrapBbCallToolPayload(payload);
+    const effectiveToolSubject =
+      unwrappedPayload?.subject.kind === "tool_use"
+        ? unwrappedPayload.subject
+        : subject;
+    const normalizedTool = effectiveToolSubject.tool.trim().toLowerCase();
     if (ALWAYS_SAFE_TOOLS.has(normalizedTool)) {
       return {
         stage: "rules",
         decision: "allow_once",
-        reason: `Strictly read-only or user-interactive tool (${subject.tool})`,
+        reason: `Strictly read-only or user-interactive tool (${effectiveToolSubject.tool})`,
         summary,
       };
     }
 
     if (READ_ONLY_FILE_TOOLS.has(normalizedTool)) {
-      const title = subject.presentation.title ?? "";
-      const detail = subject.presentation.detail ?? "";
+      const title = effectiveToolSubject.presentation.title ?? "";
+      const detail = effectiveToolSubject.presentation.detail ?? "";
       if (
         containsSensitivePathReference(title) ||
         containsSensitivePathReference(detail)
@@ -1831,14 +2002,14 @@ export function evaluateDeterministicPolicy(args: {
       return {
         stage: "rules",
         decision: "allow_once",
-        reason: `Read-only tool (${subject.tool}) on non-sensitive target`,
+        reason: `Read-only tool (${effectiveToolSubject.tool}) on non-sensitive target`,
         summary,
       };
     }
 
     if (
       CODE_MODE_TOOLS.has(normalizedTool) &&
-      isSafeCodeModeScript(subject.presentation.detail)
+      isSafeCodeModeScript(effectiveToolSubject.presentation.detail)
     ) {
       return {
         stage: "rules",

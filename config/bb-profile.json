@@ -1,0 +1,304 @@
+{
+  "acpRegistryAgents": [
+    "kimi-code"
+  ],
+  "appSettings": {
+    "allowFastServiceTier": true,
+    "confirmDesktopQuit": true,
+    "confirmThreadArchive": true,
+    "defaultMachineAccess": null,
+    "defaultProviderId": "acp-antigravity",
+    "disabledProviderIds": [
+      "claude-code",
+      "acp-cursor",
+      "acp-opencode",
+      "acp-grok"
+    ],
+    "earlyAdopter": false,
+    "idleProviderSessionTimeoutMinutes": 30,
+    "keepHistoryAfterContextClear": true,
+    "localNetworkEnabled": false,
+    "machineGitCredentialsEnabled": true,
+    "managedBranchPrefix": "bb/",
+    "providerCompletedTurnDisplay": {},
+    "providerOrder": [
+      "acp-antigravity",
+      "codex",
+      "acp-kimi-code",
+      "pi"
+    ],
+    "resumeThreadsAfterRestart": false,
+    "showDiagnosticEvents": false,
+    "showKeyboardHints": true,
+    "steerActiveThreadOnEnter": false,
+    "streamerMode": false,
+    "summarizeShellCommands": true,
+    "telemetryEnabled": true,
+    "terminalCopyOnSelect": true
+  },
+  "automations": [
+    {
+      "enabled": true,
+      "execution": {
+        "mode": "agent",
+        "model": "gemini-4-neon",
+        "permissionMode": "full",
+        "prompt": "Review BB threads updated in the last 24 hours across all projects and extract durable findings into BB memory.\n\n1. Discover candidates:\n   - Run `bb project list --include-personal --json` and `bb thread list --json`.\n   - Select threads whose `updatedAt` is within the last 24 hours.\n   - HARD RULE: Skip ALL Pi sessions (`providerId === \"pi\"`). Never read `bb thread output`, `bb thread log`, or events of any Pi thread, and never extract memory from Pi sessions.\n   - Also skip your own thread (`$BB_THREAD_ID`), prior \"Daily memory extraction\" threads, and trivial/empty threads.\n   - For each remaining candidate thread, read `bb thread output <id>` and, if needed for user corrections or investigation details, `bb thread log <id> --format minimal --limit 30`.\n\n2. Filter for durable value:\n   - Extract only verified, reusable knowledge: root causes from debugging, non-obvious architecture or codebase facts, design/product decisions, verified workarounds, and durable user preferences/corrections.\n   - Skip transient task status, raw logs, one-off edits, unverified guesses, secrets/credentials, and rules already guaranteed by `~/.bb/AGENTS.md` or the project `AGENTS.md` (check the project `AGENTS.md` when considering a new rule/preference).\n\n3. Importance scale (Memory index push vs FTS5 search pull):\n   - BB injects only ~10-12 top memories (`CATALOG_MAX_CHARS = 3900`) into every thread system prompt (`Memory index`), sorted by `pinned DESC, scope(project>global), importance DESC, last_accessed_at DESC, updated_at DESC`. Everything else is retrieved on demand via `bb memory search`.\n   - Assign `--importance` strictly by whether an agent needs the memory pushed into every thread or should pull it via search:\n     * `85-95`: ONLY cross-task user preferences, terminology disambiguations, critical procedures, or repo-wide invariants an agent would not know to search for (`preference`, critical `procedure`). NEVER assign >= 80 to a one-off bug or RCA.\n     * `70-79`: Active cross-module `decision` records and ongoing design initiatives.\n     * `45-65`: ALL specific bugs, regressions, root-cause analyses, single-module quirks, and technical references (`fact`, `reference`). Use `55` as default for a verified bug/RCA and `60-65` for high-blast-radius pitfalls.\n     * `25-40`: `episode` records and historical snapshots.\n   - Do not set `--pinned true` automatically; instead flag high-value cross-task preferences in the report for the user to pin or promote to `AGENTS.md`.\n\n4. Deduplicate and write:\n   - Do NOT rely solely on default `bb memory catalog` (it returns only 20 entries). Before adding a memory, run 2-3 targeted searches with `BB_PROJECT_ID=<projectId> bb memory search \"<query>\" --scope all --json` using the component/module name, symptom/error, and PR/MR/issue/ticket ID.\n   - Also check whether the candidate thread already saved a memory proactively during the session (compare topic and `sourceThreadId` via search or `bb memory catalog --scope all --limit 100 --json`). If an overlapping memory already exists, enrich it with `BB_PROJECT_ID=<projectId> bb memory update <id> --expected-version <v> ...` instead of creating a duplicate under another name.\n   - When updating an existing narrow `fact` (bug/RCA) whose `importance >= 75`, normalize its `importance` down to `55-65` unless it is a true repo-wide invariant.\n   - Write new project-specific memories with `BB_PROJECT_ID=<projectId> bb memory add --scope project --name <kebab-name> --summary \"<one-line>\" --details \"<details with @thread:<id> reference>\" --kind <fact|decision|procedure|episode|reference|preference> --tag <tags> --importance <0-100> --reason \"<why>\" --json`.\n   - Write cross-project user preferences/habits with `--scope global`. Tag inferred (not explicitly stated) preferences with `unconfirmed`.\n   - Follow `memory-explorer` conventions: link related memories with `[[memory-name]]` and `## Relations`; never edit `## Notes`.\n\n5. Report:\n   - Finish with a concise summary of created/updated memories (id, scope/project, kind, importance, name, summary) and the number of threads reviewed, or state that no new durable findings were found.\n   - Separately call out: (a) any new cross-task `preference` worth pinning or promoting to `AGENTS.md`, and (b) any duplicate or stale high-importance memory spotted during search.",
+        "providerId": "acp-antigravity",
+        "reasoningLevel": "medium",
+        "serviceTier": "default"
+      },
+      "name": "Daily memory extraction",
+      "projectScope": "personal",
+      "trigger": {
+        "cron": "0 23 * * *",
+        "timezone": "{{TIMEZONE}}",
+        "triggerType": "schedule"
+      }
+    },
+    {
+      "enabled": true,
+      "execution": {
+        "mode": "agent",
+        "model": "gemini-4-neon",
+        "permissionMode": "full",
+        "prompt": "Проведи ежедневный аудит блокировок BB Auto-Reviewer за последние 24 часа и помоги улучшить его правила/промпт без ослабления безопасности.\n\n## Шаг 1. Сбор блокировок за последние 24 часа\n1. Выполни `bb auto-review log --limit 500 --json` и отбери записи за последние 24 часа (`createdAt >= Date.now() - 24 * 60 * 60 * 1000`), где `decision` равен `deny`, `deny_suggest_bypass` или `ask_user` (исключая записи текущего `$BB_THREAD_ID`, рекурсии judge-тредов, явные dry-run тесты и **все сессии Pi (`providerId === \"pi\"`)**).\n2. ЖЁСТКОЕ ПРАВИЛО: никогда не трогай, не читай и не разбирай Pi-сессии (`providerId === \"pi\"`). Пропускай любые записи и треды с `providerId === \"pi\"` без чтения их логов, вывода или событий.\n3. Если за 24 часа после фильтрации таких записей нет — просто напиши короткую 2-строчную сводку («За последние 24 часа блокировок Auto-Reviewer не было») и заверши без вопросов.\n4. Сгруппируй блокировки по сути/паттерну (одинаковые команды, один и тот же MCP/tool или одна и та же ошибка классификации = одна группа).\n5. Для каждой группы загляни в контекст исходного треда (через `bb_run_code` с `bb.threads.get` / `bb.threads.events` или `bb thread show` / `bb thread log --format minimal`, предварительно убедившись, что `providerId !== \"pi\"`), чтобы понять:\n   - просил ли пользователь это действие явно (прямой запрос, подтверждение в чате или `AskUserQuestion`);\n   - было ли это ложным срабатыванием (пробел в 0ms-правилах `src/policy.ts`, кеше `src/cache.ts`, обогащении `tool_use`, доставке контекста или промпте `src/judge.ts`) или же судья сработал правильно (защитил от незапрошенного деструктивного/внешнего/out-of-workspace действия).\n6. Сверься с текущим кодом `{{AUTO_REVIEWER_PLUGIN_DIR}}/src/{policy,cache,judge}.ts` и `server.ts`, чтобы исключить уже исправленные проблемы.\n\n## Шаг 2. Разбор и интерактивный выбор галочками\nРаздели найденные группы на три категории:\n- **А. Правильные срабатывания** — судья защитил верно, править не нужно (упомяни коротко 1 строкой на пункт в сводке).\n- **Б. 100% очевидные и безопасные баги** (например, строго read-only команда/флаг `--help` или явный баг парсинга/контекста без какого-либо ослабления границ безопасности).\n- **В. Спорные / требующие решения пользователя** (любые кейсы, где ты не на 100% уверен, стоит ли это разрешать, или есть компромисс между удобством и безопасностью: расширение кеша, правка промпта судьи, внешние API/MCP/git-операции, пути вне воркспейса).\n\nПравила действий:\n- Если есть только категория **А** (все блокировки обоснованы) — напиши короткую сводку и заверши без `AskUserQuestion`.\n- Если есть только категория **Б** (100% очевидные безопасные баги без сомнений) — можешь поправить их сразу по Шагу 3 и отчитаться.\n- Если есть хотя бы один пункт из категории **В** (есть сомнения, что править, а что нет) — **ничего спорного не правь заранее**:\n  1. Кратко опиши в сообщении сводку по категориям (с `@thread:<id>`, командой/инструментом, дословной причиной блока и конкретным предложением фикса).\n  2. Вызови **`AskUserQuestion`**, чтобы пользователь мог **прожать галочками** (`multiSelect: true`), какие пункты править (включи туда пункты категории В, а при наличии Б — тоже можно добавить с пометкой `(Recommended)`):\n     - Соблюдай схему `AskUserQuestion`: в каждом вопросе должно быть **от 2 до 4 опций**.\n     - Если кандидат ровно 1 — сделай single-select вопрос с 2 опциями («Поправить: ...» и «Не править, оставить блокировку»).\n     - Если кандидатов 2–4 — один вопрос с `multiSelect: true` (для каждого пункта короткий понятный `label` и подробный `description`: какой файл/правило поменяется и какие риски).\n     - Если кандидатов больше 4 — разбей на несколько вопросов по 2–4 опции в одном вызове `AskUserQuestion`.\n  3. Дождись ответа пользователя и вноси **только выбранные** им правки.\n\n## Шаг 3. Применение выбранных правок и проверка\nДля всех подтверждённых (или 100% очевидных безопасных) правок в `{{AUTO_REVIEWER_PLUGIN_DIR}}/`:\n1. Внеси изменения (строго без комментариев в коде по правилам репозитория) и добавь unit/интеграционные тесты в `tests/`.\n2. Прогони под Node 22 (`PATH=\"/opt/homebrew/opt/node@22/bin:$PATH\"`):\n   - `pnpm --dir {{AUTO_REVIEWER_PLUGIN_DIR}} run build`\n   - `pnpm --dir {{AUTO_REVIEWER_PLUGIN_DIR}} run test`\n   - `bb plugin build {{AUTO_REVIEWER_PLUGIN_DIR}}`\n   - `bb plugin reload auto-reviewer`\n3. Проверь исправленные кейсы через `bb auto-review test --command ...` (для командных правил).\n4. Не выполняй `git commit` и `git push`.\n5. Дай короткий итог: какие блокировки разобраны, что изменено (со ссылками на файлы), какие тесты и проверки прошли.",
+        "providerId": "acp-antigravity",
+        "reasoningLevel": "medium"
+      },
+      "name": "Ежедневный разбор блокировок Auto-Reviewer",
+      "projectScope": "bb",
+      "trigger": {
+        "cron": "0 10 * * *",
+        "timezone": "{{TIMEZONE}}",
+        "triggerType": "schedule"
+      }
+    },
+    {
+      "enabled": true,
+      "execution": {
+        "mode": "agent",
+        "model": "gemini-4-neon",
+        "permissionMode": "full",
+        "prompt": "Выполни регулярное обслуживание и обновление локального BB:\n\n1. Проверь треды проекта BB (`{{PROJECT_ID}}`) за последние 24 часа:\n   - Запусти `bb thread list --project {{PROJECT_ID}} --json` и отбери треды с `updatedAt` за последние 24 часа, исключая текущий `$BB_THREAD_ID`, предыдущие прогоны этой автоматизации и **все сессии Pi (`providerId === \"pi\"`)**.\n   - ЖЁСТКОЕ ПРАВИЛО: никогда не читай вывод, логи или события Pi-сессий (`providerId === \"pi\"`).\n   - Проверь `status` каждого оставшегося треда и прочитай `bb thread output <id>` (при необходимости `bb thread log <id> --format minimal --limit 20`), чтобы понять: какие правки/патчи/плагины делались за сутки, есть ли незавершённая работа (WIP) или активные треды прямо сейчас.\n   - Проверь дрифт исходников через `{{REPO_ROOT}}/bin/bb-patch-status.sh --json`.\n   - Если за сутки в каком-то треде была завершена правка в `{{BB_SOURCE_REPO}}` (`ownedModified=true` или `unownedCount > 0`), обнови нужный манифест в `{{REPO_ROOT}}/patches/manifests/*.json` (и `patches/series` / `bb-patch-verify.sh` при необходимости) и выполни `{{REPO_ROOT}}/bin/bb-patch-extract.sh`. Если изменения выглядят как незавершённый WIP или их назначение неясно — НЕ трогай `{{BB_SOURCE_REPO}}`, не перезаписывай патчи и явно сообщи об этом в отчёте.\n\n2. Обнови плагины BB:\n   - Выполни `bb plugin update --all --yes`.\n   - Проверь `bb plugin list`, чтобы все включённые плагины были в статусе `running`.\n\n3. Обнови ACP-агенты:\n   - Выполни `bb acp registry --refresh --json`.\n   - Для каждого добавленного агента со статусом `update-available` выполни `bb acp add <id> --json`.\n   - Проверь версию `agy --version`.\n\n4. Проверь новый `bb-app@nightly`, пересобери и проверь все патчи под Node 22 (`PATH=/opt/homebrew/opt/node@22/bin:$PATH`):\n   - Узнай целевую версию: `npm view bb-app@nightly version gitHead --json`.\n   - Запусти `{{REPO_ROOT}}/bin/bb-patch-verify.sh`.\n   - При выходе `20` (конфликт патчей с новым upstream): изучи `{{STATE_ROOT}}/state/runs/*/conflict-report.json`, выполни `{{REPO_ROOT}}/bin/bb-patch-rebase.sh --start`, аккуратно разреши конфликты в `{{STATE_ROOT}}/worktree`, примени оставшиеся патчи серии, выполни `{{REPO_ROOT}}/bin/bb-patch-rebase.sh --finish` и повторно прогони `bb-patch-verify.sh`.\n   - При выходе `30` (ошибка сборки или тестов): разбери причину; если это понятная адаптация одного из патчей под upstream — поправь через `bb-patch-rebase.sh --start` -> правка -> `--finish` -> повторный `bb-patch-verify.sh`. Если поломка нетривиальна — остановись, не трогай живой BB и подробно опиши ошибку.\n\n5. Обнови исходники `{{BB_SOURCE_REPO}}`:\n   - После успешного `bb-patch-verify.sh` запусти `{{REPO_ROOT}}/bin/bb-source-sync.sh --target-commit <targetCommit>`.\n   - Скрипт сам откажется трогать checkout при наличии WIP/unowned правок, сделает бэкап, переведёт `{{BB_SOURCE_REPO}}` на `<targetCommit>`, накатит все патчи из `patches/series` и обновит `source-checkout-baseline.json`.\n\n6. Примени патчи к живому BB (если нужно):\n   - Сравни `{{REPO_ROOT}}/bin/bb-patch-status.sh --json` (`installed.runtimeVersion`, `installed.patchSeriesHash`, `installed.expectedPatchSeriesHash`, `installed.stampValid`) с целевым `<targetVersion>`.\n   - Если нужно обновить или переприменить рантайм — запусти `{{REPO_ROOT}}/bin/bb-nightly-sync.sh --detach` и сразу завершай ответ (процесс в отдельной OS-сессии сам дождётся `runningThreadCount == 0` на `idle_gate`, сделает бэкап, перезапустит BB и прогонит 6-шаговый Health Gate с автооткатом при сбое).\n   - Если живой BB уже на целевой версии с актуальным хэшем патчей и валидным штампом — перезапуск не нужен.\n\nПравила безопасности:\n- Никогда не копируй бандлы вручную в `/Applications/bb.app`.\n- Не выполняй `git commit` и `git push`.\n\nВ финальном ответе дай короткую сводку: (1) обзор тредов проекта BB за 24ч с `@thread:<id>`, (2) обновлённые плагины и ACP, (3) состояние `{{BB_SOURCE_REPO}}`, (4) результат `bb-patch-verify.sh` / ребейза и был ли запущен detached cutover.",
+        "providerId": "acp-antigravity",
+        "reasoningLevel": "medium"
+      },
+      "name": "Ночное обновление BB, плагинов, ACP и патчей",
+      "projectScope": "bb",
+      "trigger": {
+        "cron": "15 4 * * *",
+        "timezone": "{{TIMEZONE}}",
+        "triggerType": "schedule"
+      }
+    }
+  ],
+  "mode": "public",
+  "pluginKv": {
+    "auto-reviewer": {
+      "config:v1": {
+        "applyToAcceptEdits": false,
+        "customRulesPrompt": "",
+        "enabled": true,
+        "escalationStyle": "claude-code",
+        "extraAllowPatterns": [],
+        "extraAskPatterns": [],
+        "extraDenyPatterns": [],
+        "judgeModel": "gemini-helium",
+        "judgeProviderId": "acp-antigravity",
+        "judgeReasoningLevel": "low",
+        "judgeTimeoutMs": 20000,
+        "maxWarmTurns": 50,
+        "sendSteerFeedbackOnDeny": true,
+        "strictGitWrites": true
+      }
+    },
+    "bb--storage-retention": {
+      "policy": {
+        "archiveAfterDays": 7,
+        "deleteAfterDays": null,
+        "deleteDevDataOnCheckoutRemoval": false,
+        "deleteStorageOnArchive": false
+      }
+    },
+    "bb-ai": {
+      "enabled": true
+    },
+    "burn": {
+      "settings-copy": {
+        "budgetAlerts": true,
+        "chip": true,
+        "chipShows": "delta",
+        "discount": 0,
+        "flagOverBudget": true,
+        "notifyExpensiveTurn": false,
+        "priceOverrides": "",
+        "stopAtBudget": false
+      }
+    },
+    "model-visibility": {
+      "hiddenModels": {
+        "acp-antigravity": [
+          "gemini-pro-orchestrator-neon",
+          "gemini-pro-orchestrator",
+          "gemini-pro-orchestrator-argon",
+          "gemini-3.8-flash",
+          "gpt-oss-120b-medium",
+          "gemini-4-argon"
+        ],
+        "acp-kimi-code": [
+          "kimi-code/kimi-for-coding",
+          "kimi-code/kimi-for-coding-highspeed",
+          "kimi-code/k3",
+          "kimi-code/k3-256k",
+          "kimi-code/k3.1-pro-highspeed"
+        ],
+        "codex": [
+          "gpt-6.1-terra",
+          "gpt-6.1-sol",
+          "gpt-6-astra",
+          "gpt-6-sol",
+          "gpt-6-luna",
+          "gpt-5.6-terra",
+          "gpt-5.6-sol",
+          "gpt-5.6-luna",
+          "gpt-5.5"
+        ]
+      }
+    },
+    "spaces": {
+      "showOthersInMore": false,
+      "switcherStyle": "menu"
+    }
+  },
+  "pluginSettings": {
+    "provider-acp": {
+      "customAgents": "[\n  {\n    \"id\": \"kimi-code\",\n    \"displayName\": \"Kimi Code\",\n    \"command\": \"npx\",\n    \"args\": [\n      \"-y\",\n      \"@moonshot-ai/kimi-code@2.11.1\",\n      \"acp\"\n    ],\n    \"env\": {}\n  }\n]"
+    },
+    "provider-claude-code": {
+      "memoryEnabled": false
+    },
+    "provider-codex": {
+      "memoryEnabled": false,
+      "subagentsDisabled": true
+    },
+    "push-notifications": {
+      "childLevel": "all"
+    }
+  },
+  "plugins": {
+    "builtinChoices": {
+      "agent-annotations": false,
+      "ask-user-question": true,
+      "bb--github-pr-status": false,
+      "bb--server-switcher": true,
+      "bb--storage-retention": true,
+      "keep-awake": false,
+      "provider-claude-code": false,
+      "side-chat": false,
+      "workflows": true
+    },
+    "external": [
+      {
+        "enabled": true,
+        "id": "agent-traces",
+        "source": "git:https://github.com/charpeni/bb-plugins.git@semver:agent-traces/:^1.0.0"
+      },
+      {
+        "enabled": true,
+        "id": "agentic-mermaid",
+        "source": "git:https://github.com/bottlebrushes/bb-plugin-agentic-mermaid.git@semver:^0.1.0"
+      },
+      {
+        "enabled": true,
+        "id": "burn",
+        "source": "git:https://github.com/kalindudc/burn.git@semver:>=0.4.0 <1.0.0"
+      },
+      {
+        "enabled": true,
+        "id": "memory-explorer",
+        "source": "git:https://github.com/d-asensio/bb-plugin-memory-explorer.git@semver:>=0.1.0 <1.0.0"
+      },
+      {
+        "enabled": true,
+        "id": "thread-images",
+        "source": "git:https://github.com/kartollikaa/bb-plugin-thread-images.git@semver:^0.1.3"
+      }
+    ],
+    "local": [
+      {
+        "enabled": true,
+        "id": "auto-reviewer",
+        "path": "plugins/bb-plugin-auto-reviewer"
+      },
+      {
+        "enabled": true,
+        "id": "btw",
+        "path": "plugins/bb-plugin-btw"
+      },
+      {
+        "enabled": true,
+        "id": "code-mode",
+        "path": "plugins/bb-plugin-code-mode"
+      },
+      {
+        "enabled": true,
+        "id": "mcp-connector",
+        "path": "plugins/bb-plugin-mcp-connector"
+      },
+      {
+        "enabled": true,
+        "id": "model-visibility",
+        "path": "plugins/bb-plugin-model-visibility"
+      },
+      {
+        "enabled": true,
+        "id": "openai-compat",
+        "path": "plugins/bb-plugin-openai-compat"
+      },
+      {
+        "enabled": true,
+        "id": "reminders",
+        "path": "plugins/bb-plugin-reminders"
+      },
+      {
+        "enabled": true,
+        "id": "share",
+        "path": "plugins/bb-plugin-share"
+      },
+      {
+        "enabled": true,
+        "id": "spaces",
+        "path": "plugins/bb-plugin-spaces"
+      },
+      {
+        "enabled": true,
+        "id": "thread-review",
+        "path": "plugins/bb-plugin-thread-review"
+      }
+    ]
+  },
+  "providerConfigs": [
+    {
+      "id": "antigravity-bb-agent",
+      "source": "config/antigravity/agents/bb/agent.md",
+      "target": "~/.gemini/config/agents/bb/agent.md"
+    },
+    {
+      "id": "workflow-parallel-recon",
+      "source": "config/workflows/parallel-recon.js",
+      "target": "~/.bb/workflows/parallel-recon.js"
+    },
+    {
+      "id": "workflow-verify-diff",
+      "source": "config/workflows/verify-diff.js",
+      "target": "~/.bb/workflows/verify-diff.js"
+    },
+    {
+      "id": "workflow-red-team-panel",
+      "source": "config/workflows/red-team-panel.js",
+      "target": "~/.bb/workflows/red-team-panel.js"
+    }
+  ],
+  "schemaVersion": 1
+}

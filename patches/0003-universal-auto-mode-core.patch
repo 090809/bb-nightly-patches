@@ -1,8 +1,8 @@
 diff --git a/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx b/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx
-index 30bf0ec8be179410a9097e3751c3282a5c242902..82bb65fc253c9d1688e5b06d34dd3b01a6ed913a 100644
+index a319b7a11e4bae3ef29e4dc0a155692249a7445a..51d6bbdd974b70ce6f2bdf1b3664ba790a686f8d 100644
 --- a/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx
 +++ b/apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx
-@@ -15,6 +15,7 @@ import {
+@@ -16,6 +16,7 @@ import {
  } from "react";
  import { createPortal } from "react-dom";
  import { useImmediateRouteNavigate } from "@/components/ui/app-route-anchor";
@@ -10,7 +10,7 @@ index 30bf0ec8be179410a9097e3751c3282a5c242902..82bb65fc253c9d1688e5b06d34dd3b01
  import type { IconName } from "@bb/shared-ui/icon";
  import type { PromptMentionLinkResolver } from "@bb/client-core";
  import {
-@@ -823,9 +824,37 @@ export function ThreadDetailPromptArea({
+@@ -819,9 +820,37 @@ export function ThreadDetailPromptArea({
    const permissionMode = isPermissionSnapshot
      ? (defaultExecutionOptions?.permissionMode ?? selectedPermissionMode)
      : selectedPermissionMode;
@@ -50,10 +50,10 @@ index 30bf0ec8be179410a9097e3751c3282a5c242902..82bb65fc253c9d1688e5b06d34dd3b01
      ? `${thread.id}:${modelFallback.sourceSeq}`
      : null;
 diff --git a/apps/cli/src/commands/thread/actions.ts b/apps/cli/src/commands/thread/actions.ts
-index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b54db0bab 100644
+index 29974f5f0dd9567ad30e709cf7c3eb92cccc97d6..ca38c6f130bf9578f4c903be8c82a334e6208237 100644
 --- a/apps/cli/src/commands/thread/actions.ts
 +++ b/apps/cli/src/commands/thread/actions.ts
-@@ -52,6 +52,7 @@ interface ThreadUpdateCommandOptions {
+@@ -53,6 +53,7 @@ interface ThreadUpdateCommandOptions {
    section?: string;
    clearSection?: boolean;
    model?: string;
@@ -61,7 +61,7 @@ index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b
    reasoningLevel?: string;
    visibility?: string;
    parentNotifications?: string;
-@@ -156,6 +157,7 @@ interface ThreadUpdateBody {
+@@ -150,6 +151,7 @@ interface ThreadUpdateBody {
    sectionId?: string | null;
    parentThreadId?: string | null;
    model?: string;
@@ -69,7 +69,7 @@ index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b
    reasoningLevel?: ReasoningLevel;
    visibility?: ThreadVisibility;
    parentNotifications?: ThreadParentNotifications;
-@@ -179,6 +181,10 @@ export function registerActionsCommands(
+@@ -173,6 +175,10 @@ export function registerActionsCommands(
        "--model <model>",
        "Set the sticky model applied on the thread's next turn",
      )
@@ -80,7 +80,7 @@ index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b
      .option(
        "--reasoning-level <level>",
        "Set the sticky reasoning level applied on the thread's next turn: low, medium, high, xhigh, max (provider-dependent)",
-@@ -196,6 +202,7 @@ export function registerActionsCommands(
+@@ -190,6 +196,7 @@ export function registerActionsCommands(
            if (opts.section && opts.clearSection) {
              throw new Error("Cannot combine --section with --clear-section.");
            }
@@ -88,7 +88,7 @@ index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b
            const reasoningLevel = parseReasoningLevel(opts.reasoningLevel);
            const visibility =
              opts.visibility === undefined
-@@ -211,12 +218,13 @@ export function registerActionsCommands(
+@@ -205,12 +212,13 @@ export function registerActionsCommands(
              !opts.clearSection &&
              !opts.title &&
              !opts.model &&
@@ -103,7 +103,7 @@ index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b
              );
            }
  
-@@ -245,6 +253,9 @@ export function registerActionsCommands(
+@@ -239,6 +247,9 @@ export function registerActionsCommands(
            if (opts.model) {
              body.model = opts.model;
            }
@@ -113,7 +113,7 @@ index 72e10b4177bf49eb8bd0bac0d61e635f066b6486..d774905972b47399d5de4b9ef5a3451b
            if (reasoningLevel) {
              body.reasoningLevel = reasoningLevel;
            }
-@@ -277,6 +288,9 @@ export function registerActionsCommands(
+@@ -271,6 +282,9 @@ export function registerActionsCommands(
            if (opts.model) {
              console.log(`Model: ${opts.model}`);
            }
@@ -285,10 +285,10 @@ index 469ec5cb814588215e78e45e1fd4bfcd4da9b443..282a61ece545843c6ad69d37cb7fd409
        if (registered.outcome === "rejected") {
          return context.json({
 diff --git a/apps/server/src/routes/threads/base.ts b/apps/server/src/routes/threads/base.ts
-index 85eac72ac99e10ed034bd8d4836407d705c36ced..e403e83ebac6030820b454c20b2df5a18b506460 100644
+index a58ac225c22a8a08684e9558b1cc06d91a386b52..7c8afa29e14259858bd2c0b0a7bd52eaaea36f27 100644
 --- a/apps/server/src/routes/threads/base.ts
 +++ b/apps/server/src/routes/threads/base.ts
-@@ -71,6 +71,12 @@ import {
+@@ -76,6 +76,12 @@ import {
  import { assertValidParentThread } from "../../services/threads/thread-parent.js";
  import { handleThreadOwnershipChange } from "../../services/threads/thread-ownership.js";
  import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
@@ -301,7 +301,7 @@ index 85eac72ac99e10ed034bd8d4836407d705c36ced..e403e83ebac6030820b454c20b2df5a1
  import { applyThreadSessionOptionPatch } from "../../services/threads/thread-session-options.js";
  import { emitPluginThreadDeleted } from "../../services/plugins/plugin-thread-events.js";
  
-@@ -469,6 +475,32 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
+@@ -481,6 +487,32 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
        });
      }
  
@@ -334,7 +334,7 @@ index 85eac72ac99e10ed034bd8d4836407d705c36ced..e403e83ebac6030820b454c20b2df5a1
      if (payload.sessionOptions !== undefined) {
        applyThreadSessionOptionPatch(deps, {
          thread,
-@@ -541,6 +573,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
+@@ -553,6 +585,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
        const deleted = getThread(deps.db, dependent.id);
        if (!deleted) continue;
        if (dependent.deletedAt === null) emitPluginThreadDeleted(deleted);
@@ -599,7 +599,7 @@ index 0000000000000000000000000000000000000000..15858aa4d734e997831bab719b90fa07
 +  return { action: "ask_user", pluginId: null, reason: null };
 +}
 diff --git a/apps/server/src/services/interactions/pending-interactions.ts b/apps/server/src/services/interactions/pending-interactions.ts
-index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a70882dd8 100644
+index 8bbf58f8b3fc9195720d9f7b7b28f18e9a442ddc..c2ad2c5da3a0c45f22de0cc8eb597773813724b0 100644
 --- a/apps/server/src/services/interactions/pending-interactions.ts
 +++ b/apps/server/src/services/interactions/pending-interactions.ts
 @@ -1,7 +1,6 @@
@@ -630,7 +630,7 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
    private pluginDirectory: PendingInteractionPluginDirectory | null = null;
    private started = false;
    private interactionSettledListener: ThreadInteractionSettledListener | null =
-@@ -423,6 +426,8 @@ export class PendingInteractionLifecycle {
+@@ -425,6 +428,8 @@ export class PendingInteractionLifecycle {
          threadId,
          statuses: ["pending", "resolving"],
        }),
@@ -639,7 +639,7 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
      );
    }
  
-@@ -536,6 +541,150 @@ export class PendingInteractionLifecycle {
+@@ -538,6 +543,150 @@ export class PendingInteractionLifecycle {
        : { outcome: "created", interaction: registered.interaction };
    }
  
@@ -790,7 +790,7 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
    requestPluginInteraction(
      args: RequestPluginInteractionArgs,
    ): Promise<PluginInteractionResult> {
-@@ -863,6 +1012,10 @@ export class PendingInteractionLifecycle {
+@@ -865,6 +1014,10 @@ export class PendingInteractionLifecycle {
      }
  
      const interaction = toPendingInteraction(updated);
@@ -801,7 +801,7 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
      this.settleInteractionTerminalStateInTransaction(deps, interaction);
      return interaction;
    }
-@@ -880,6 +1033,13 @@ export class PendingInteractionLifecycle {
+@@ -882,6 +1035,13 @@ export class PendingInteractionLifecycle {
      }
  
      const interaction = toPendingInteraction(updated);
@@ -815,7 +815,7 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
      this.settleInteractionTerminalStateInTransaction(deps, interaction);
      return interaction;
    }
-@@ -996,6 +1156,11 @@ export class PendingInteractionLifecycle {
+@@ -998,6 +1158,11 @@ export class PendingInteractionLifecycle {
        this.settleInterruptedPluginWaiter(interaction);
      }
      for (const interaction of interactions) {
@@ -827,7 +827,7 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
        this.settleInteractionTerminalState(interaction);
      }
      return interactions;
-@@ -1007,6 +1172,13 @@ export class PendingInteractionLifecycle {
+@@ -1009,6 +1174,13 @@ export class PendingInteractionLifecycle {
    ): PendingInteraction[] {
      const interactions = rows.map(toPendingInteraction);
      for (const interaction of interactions) {
@@ -841,34 +841,6 @@ index 64158ce515c429ce2a778ab296e49c622bbf3225..da5a7dbf122f7fb3d026fd8b6db7500a
        this.settleInteractionTerminalStateInTransaction(deps, interaction);
      }
      for (const interaction of interactions) {
-diff --git a/apps/server/src/services/plugins/plugin-api.ts b/apps/server/src/services/plugins/plugin-api.ts
-index 41d034d73ec6ad08618f585d882c1ed8b00f2f87..55dba00afb08a606c57a760460c4ac01f521e031 100644
---- a/apps/server/src/services/plugins/plugin-api.ts
-+++ b/apps/server/src/services/plugins/plugin-api.ts
-@@ -671,6 +671,7 @@ export function createPluginApi(options: {
-   const hooks: PluginHookRecords = {
-     "message.dispatch": null,
-     "thread.delete_finalize": null,
-+    "interaction.approval": null,
-   };
-   const environmentCompositions = new Map<
-     string,
-@@ -1276,12 +1277,9 @@ export function createPluginApi(options: {
-     },
-     async recheck(hook) {
-       assertLive();
--      // `thread.delete_finalize` is asked again on every purge pass, so only
--      // `message.dispatch` has a re-attempt to schedule. Resolves on
--      // SCHEDULING. The walk runs on a later macrotask, and the caller is not
--      // the one it reports to — a failed re-attempt lands on the row it
--      // failed, like every other background drain.
--      if (hook === "message.dispatch") requestQueueDrain();
-+      if (hook === "message.dispatch") {
-+        requestQueueDrain();
-+      }
-     },
-   };
- 
 diff --git a/apps/server/src/services/threads/thread-commands.ts b/apps/server/src/services/threads/thread-commands.ts
 index 33f85d4bb4fc47c80cc199f65669e164881388e3..059b55621fdbf077fc3bd060040875dc769898df 100644
 --- a/apps/server/src/services/threads/thread-commands.ts
@@ -937,7 +909,7 @@ index 33f85d4bb4fc47c80cc199f65669e164881388e3..059b55621fdbf077fc3bd060040875dc
  }
  
 diff --git a/apps/server/src/services/threads/thread-execution-plan.ts b/apps/server/src/services/threads/thread-execution-plan.ts
-index 3acac18fae91d90d2078d4203038ca773f07e0e0..aa3bc2f781ca1ee9538b639d48e0e7a9db9d5e2c 100644
+index 47ec8bc673a98e60eda7530f8c8cb09b31ebd5ef..5ebcb2247fed9fdeb466d6c26312c38df8343e6d 100644
 --- a/apps/server/src/services/threads/thread-execution-plan.ts
 +++ b/apps/server/src/services/threads/thread-execution-plan.ts
 @@ -27,6 +27,7 @@ import {
@@ -1858,18 +1830,9 @@ index fb129abc949841c82e466941dce66cf0726951de..5387128c8be0615a7d6180d891d277ee
        ok: true,
        value: await run(),
 diff --git a/apps/server/test/services/plugins/first-party-provider-plugins.test.ts b/apps/server/test/services/plugins/first-party-provider-plugins.test.ts
-index 26f782cbc677d6cd1e26b97d4050b58209d44806..4c196c8ca19c763ccece3912b85a9fa0f480f3fd 100644
+index 89fa221dc9447b19a3e7909120ef79a69705aaaa..4c196c8ca19c763ccece3912b85a9fa0f480f3fd 100644
 --- a/apps/server/test/services/plugins/first-party-provider-plugins.test.ts
 +++ b/apps/server/test/services/plugins/first-party-provider-plugins.test.ts
-@@ -106,7 +106,7 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
-     supportsThreadRename: false,
-     fork: "tip",
-     supportsManualCompaction: true,
--    supportsUsage: false,
-+    supportsUsage: true,
-     visibility: "installed",
-     hasLogo: true,
-   },
 @@ -308,7 +308,7 @@ describe("first-party provider plugins", () => {
              supportsThreadRename: false,
              supportsServiceTier: false,
@@ -1889,10 +1852,10 @@ index 26f782cbc677d6cd1e26b97d4050b58209d44806..4c196c8ca19c763ccece3912b85a9fa0
              supportsSessionRewind: false,
              modelCatalogScope: "host",
 diff --git a/apps/server/test/threads/dispatch-hooks.test.ts b/apps/server/test/threads/dispatch-hooks.test.ts
-index 3920492d0ae6a2c3cc1cf5ffae76f9948d184090..6509009575ec8cfd33e5e216f1d63c50b3807c25 100644
+index 4f1b1fbee096e29b8e7b14182d312aa174480c07..216129db619687bf784faaaf308758730919c2e2 100644
 --- a/apps/server/test/threads/dispatch-hooks.test.ts
 +++ b/apps/server/test/threads/dispatch-hooks.test.ts
-@@ -53,7 +53,9 @@ import { listEvents } from "@bb/db/testing";
+@@ -57,7 +57,9 @@ import { listEvents } from "@bb/db/testing";
  const WORKSPACE_PATH = "/tmp/dispatch-hooks-project";
  
  type HookRegistry = {
@@ -1903,7 +1866,7 @@ index 3920492d0ae6a2c3cc1cf5ffae76f9948d184090..6509009575ec8cfd33e5e216f1d63c50
  };
  
  function emptyRegistry(): HookRegistry {
-@@ -64,8 +66,10 @@ function installHooks(
+@@ -68,8 +70,10 @@ function installHooks(
    registry: HookRegistry,
    options: { decisionTimeoutMs?: number } = {},
  ): void {
@@ -1916,10 +1879,10 @@ index 3920492d0ae6a2c3cc1cf5ffae76f9948d184090..6509009575ec8cfd33e5e216f1d63c50
      decisionTimeoutMs: options.decisionTimeoutMs ?? 10_000,
      isLoadingPlugins: () => false,
 diff --git a/apps/server/test/threads/dispatcher-paths.test.ts b/apps/server/test/threads/dispatcher-paths.test.ts
-index 1759adeedcc761c0cb472f8e2888d64c11827994..5b6953eb353b1cb65c6edb5c9438745086841b67 100644
+index f608bfed09eb9f1d3d827d35b13d1317d6333cb2..99b2761b2489d52ef2237a4195a44dfd4e1928b9 100644
 --- a/apps/server/test/threads/dispatcher-paths.test.ts
 +++ b/apps/server/test/threads/dispatcher-paths.test.ts
-@@ -54,7 +54,7 @@ import { listEvents } from "@bb/db/testing";
+@@ -55,7 +55,7 @@ import { listEvents } from "@bb/db/testing";
  const WORKSPACE_PATH = "/tmp/dispatcher-paths-project";
  
  type HookRegistry = {
@@ -1928,7 +1891,7 @@ index 1759adeedcc761c0cb472f8e2888d64c11827994..5b6953eb353b1cb65c6edb5c94387450
  };
  
  function installDispatchHook(
-@@ -70,7 +70,7 @@ function installDispatchHook(
+@@ -71,7 +71,7 @@ function installDispatchHook(
      "message.dispatch": [{ pluginId: "dispatcher-paths-test", handler }],
    };
    setPluginHookProvider({
@@ -1938,10 +1901,10 @@ index 1759adeedcc761c0cb472f8e2888d64c11827994..5b6953eb353b1cb65c6edb5c94387450
      decisionTimeoutMs: 10_000,
      isLoadingPlugins: () => false,
 diff --git a/apps/server/test/threads/environment-providers.test.ts b/apps/server/test/threads/environment-providers.test.ts
-index eee7e5229b917877e08b329daeb59158428c24ff..6071c3db9137a7ca1f46ef5c8c6a25298830d72d 100644
+index c178546bda887b7eda4d1a953b226ee3797b7f2c..f88951628de9fc7e01ba91fc11ef21e3dfbca8dc 100644
 --- a/apps/server/test/threads/environment-providers.test.ts
 +++ b/apps/server/test/threads/environment-providers.test.ts
-@@ -171,7 +171,11 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
+@@ -172,7 +172,11 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
    const environmentIntents: PluginDispatchEnvironmentIntent[] = [];
    const registry: {
      [K in PluginHookName]: PluginHookRegistration<K>[];
@@ -1954,7 +1917,7 @@ index eee7e5229b917877e08b329daeb59158428c24ff..6071c3db9137a7ca1f46ef5c8c6a2529
    registry["message.dispatch"].push({
      pluginId: "observer",
      handler: (context) => {
-@@ -181,7 +185,7 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
+@@ -182,7 +186,7 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
      },
    });
    setPluginHookProvider({
@@ -2018,7 +1981,7 @@ index d5a41c0c3c2b187a669f7f28e5a94ad171cbe5e7..5d748e5f77bb0c4b3d4e2e1450e29281
          ok: true,
          value: await run(),
 diff --git a/apps/server/test/threads/queued-message-update.test.ts b/apps/server/test/threads/queued-message-update.test.ts
-index 9379ec0dd153a1e4da3d9a85260c46dfb49720b6..9d25f2d245ff3345f829532e65fd6cc0b823b6de 100644
+index 8849e8be7d2bb62cc822ec3fe168b8cef64400ad..81be8ebe70b9331962e52be68a0cc30b2c350f42 100644
 --- a/apps/server/test/threads/queued-message-update.test.ts
 +++ b/apps/server/test/threads/queued-message-update.test.ts
 @@ -41,7 +41,7 @@ const WORKSPACE_PATH = "/tmp/queued-message-update";
@@ -2040,7 +2003,7 @@ index 9379ec0dd153a1e4da3d9a85260c46dfb49720b6..9d25f2d245ff3345f829532e65fd6cc0
      decisionTimeoutMs: 10_000,
      isLoadingPlugins: () => false,
 diff --git a/apps/server/test/threads/requested-queue-drain.test.ts b/apps/server/test/threads/requested-queue-drain.test.ts
-index 7bf668e25ff639bc5972c33e93821d70b3ea0599..b942bfb22e1f07ed67073a86e9b2c9e177fc3be2 100644
+index 72471d9898d2828e1edd38719d98c121d55561d8..33dbf6c7abadcb166437084bef9f59117619f21f 100644
 --- a/apps/server/test/threads/requested-queue-drain.test.ts
 +++ b/apps/server/test/threads/requested-queue-drain.test.ts
 @@ -51,12 +51,16 @@ function requestPluginWake(harness: TestAppHarness): void {
@@ -2063,10 +2026,10 @@ index 7bf668e25ff639bc5972c33e93821d70b3ea0599..b942bfb22e1f07ed67073a86e9b2c9e1
        ok: true,
        value: await run(),
 diff --git a/apps/server/test/threads/system-notice-dispatch.test.ts b/apps/server/test/threads/system-notice-dispatch.test.ts
-index cf663f3b2e5c55e9686911be481397da86b6c5f9..7c93e44e2f1dea30b77a32da61c668d12431378f 100644
+index 54637da0d084bf99c726412f224acef5e2cf61a2..2d99e0f524fe064d10b36be5a96b27f0cdc0463b 100644
 --- a/apps/server/test/threads/system-notice-dispatch.test.ts
 +++ b/apps/server/test/threads/system-notice-dispatch.test.ts
-@@ -56,7 +56,7 @@ import { listEvents } from "@bb/db/testing";
+@@ -57,7 +57,7 @@ import { listEvents } from "@bb/db/testing";
  const WORKSPACE_PATH = "/tmp/system-notice-project";
  
  type HookRegistry = {
@@ -2075,7 +2038,7 @@ index cf663f3b2e5c55e9686911be481397da86b6c5f9..7c93e44e2f1dea30b77a32da61c668d1
  };
  
  function installDispatchHook(
-@@ -72,7 +72,7 @@ function installDispatchHook(
+@@ -73,7 +73,7 @@ function installDispatchHook(
      "message.dispatch": [{ pluginId: "notice-test", handler }],
    };
    setPluginHookProvider({
@@ -2085,10 +2048,10 @@ index cf663f3b2e5c55e9686911be481397da86b6c5f9..7c93e44e2f1dea30b77a32da61c668d1
      decisionTimeoutMs: 10_000,
      isLoadingPlugins: () => false,
 diff --git a/apps/server/test/threads/turn-failed-retry.test.ts b/apps/server/test/threads/turn-failed-retry.test.ts
-index b322e90e954915dd5f6b4b7307b8033b7ea29b29..3dc989dc57a087703af212bc44c915712b0e90b2 100644
+index e824a6e11a451c18cdf55cd743ce18913388c00b..9bb5d0195eb0161ff30c0ffd7b6c34fc76601196 100644
 --- a/apps/server/test/threads/turn-failed-retry.test.ts
 +++ b/apps/server/test/threads/turn-failed-retry.test.ts
-@@ -53,7 +53,7 @@ const WORKSPACE_PATH = "/tmp/turn-failed-project";
+@@ -64,7 +64,7 @@ const threadFailedTurnBody = z.object({
  type MessageDispatchRegistration = PluginHookRegistration<"message.dispatch">;
  
  type HookRegistry = {
@@ -2097,7 +2060,7 @@ index b322e90e954915dd5f6b4b7307b8033b7ea29b29..3dc989dc57a087703af212bc44c91571
  };
  
  function installHooks(
-@@ -64,7 +64,7 @@ function installHooks(
+@@ -75,7 +75,7 @@ function installHooks(
      "thread.delete_finalize": [],
    };
    setPluginHookProvider({
@@ -2118,11 +2081,23 @@ index ea0cc8f71e2a89c2408eefa438299d916e7a9e18..f3797be95ebf3d7645d4a50ba453951c
      }),
    ],
    approvalDecisionDiscriminatorError,
+diff --git a/packages/plugin-sdk/src/internal/host-policy.ts b/packages/plugin-sdk/src/internal/host-policy.ts
+index 1384714cf80d8c0a5a603ff509d2005125316fef..dd9a803687a7b1b7e89f5ce39a7fe7eeec291613 100644
+--- a/packages/plugin-sdk/src/internal/host-policy.ts
++++ b/packages/plugin-sdk/src/internal/host-policy.ts
+@@ -2544,6 +2544,7 @@ export function createPluginHooks(
+   const records: { [K in PluginHookName]: PluginHookHandler<K> | null } = {
+     "message.dispatch": null,
+     "thread.delete_finalize": null,
++    "interaction.approval": null,
+   };
+   const api: PluginHooks = {
+     on(hook, handler) {
 diff --git a/packages/sdk/src/areas/threads.ts b/packages/sdk/src/areas/threads.ts
-index c8e1aeb6d16178b7a06bb6fb5aaf808311534569..57b817ff52c5ed08b3e7a56fdf9c1422abffbc17 100644
+index ac52ed5bf2605ace715388472ade0a3c3f1309a4..1d72345dab0e84568518b1e00fb4a20fe1214a84 100644
 --- a/packages/sdk/src/areas/threads.ts
 +++ b/packages/sdk/src/areas/threads.ts
-@@ -1038,6 +1038,7 @@ function updateJson(args: ThreadUpdateArgs): UpdateThreadRequest {
+@@ -1039,6 +1039,7 @@ function updateJson(args: ThreadUpdateArgs): UpdateThreadRequest {
      sectionId: args.sectionId,
      parentThreadId: args.parentThreadId,
      model: args.model,
@@ -2131,10 +2106,10 @@ index c8e1aeb6d16178b7a06bb6fb5aaf808311534569..57b817ff52c5ed08b3e7a56fdf9c1422
      sessionOptions: args.sessionOptions,
      visibility: args.visibility,
 diff --git a/packages/server-contract/src/api/threads.ts b/packages/server-contract/src/api/threads.ts
-index 34c9d5c8d68ecf9e561e9b9eeb901113d579d674..37b53f431dea692283f5e5b68e2742ce03188a03 100644
+index acc5fc87f8558294db6f5f9f68cf0dd898d10f20..30feedbc6b313647dc1a551ea9a2fbf098331a1d 100644
 --- a/packages/server-contract/src/api/threads.ts
 +++ b/packages/server-contract/src/api/threads.ts
-@@ -865,6 +865,7 @@ export const updateThreadRequestSchema = z
+@@ -895,6 +895,7 @@ export const updateThreadRequestSchema = z
      sectionId: z.string().min(1).nullable(),
      parentThreadId: z.string().min(1).nullable(),
      model: z.string().min(1).nullable(),
@@ -2142,7 +2117,7 @@ index 34c9d5c8d68ecf9e561e9b9eeb901113d579d674..37b53f431dea692283f5e5b68e2742ce
      reasoningLevel: reasoningLevelSchema.nullable(),
      sessionOptions: z.record(
        z.string().min(1),
-@@ -881,6 +882,7 @@ export const updateThreadRequestSchema = z
+@@ -911,6 +912,7 @@ export const updateThreadRequestSchema = z
        value.sectionId !== undefined ||
        value.parentThreadId !== undefined ||
        value.model !== undefined ||
@@ -2151,10 +2126,10 @@ index 34c9d5c8d68ecf9e561e9b9eeb901113d579d674..37b53f431dea692283f5e5b68e2742ce
        value.sessionOptions !== undefined ||
        value.visibility !== undefined,
 diff --git a/plugins/provider-acp/src/declaration.ts b/plugins/provider-acp/src/declaration.ts
-index f67639a29e24a949a8cbf4ae9e1bd548b5fa42d3..883fc2b2e2723e4fe9feb52118b2ec4f3a74f19f 100644
+index a568eba19c30c64e7972c7f1abf5c428c6412cdf..7062299b5e3b564491b189d671addb12b3ff28e0 100644
 --- a/plugins/provider-acp/src/declaration.ts
 +++ b/plugins/provider-acp/src/declaration.ts
-@@ -12,7 +12,7 @@ const ACP_BASE_CAPABILITIES: PluginProviderCapabilities = {
+@@ -12,7 +12,7 @@ const ACP_BASE_CAPABILITIES: ProviderCapabilities = {
    supportsThreadArchive: false,
    supportsThreadRename: false,
    fork: "none",
@@ -2164,7 +2139,7 @@ index f67639a29e24a949a8cbf4ae9e1bd548b5fa42d3..883fc2b2e2723e4fe9feb52118b2ec4f
  };
  
 diff --git a/plugins/provider-claude-code/src/interactions.test.ts b/plugins/provider-claude-code/src/interactions.test.ts
-index bdff313a0cb8a5e663dce3d8a85ebbb28329fc8f..bcc8c45ee55f40f278fef74eb4893ff6e9c3c901 100644
+index 9e3a487cc299f71b2cf58900aca2f80715a692d3..d48523fd2759598421231b7df18fb90fc472c636 100644
 --- a/plugins/provider-claude-code/src/interactions.test.ts
 +++ b/plugins/provider-claude-code/src/interactions.test.ts
 @@ -970,4 +970,38 @@ describe("claude-code interactive requests", () => {
@@ -2207,7 +2182,7 @@ index bdff313a0cb8a5e663dce3d8a85ebbb28329fc8f..bcc8c45ee55f40f278fef74eb4893ff6
 +  });
  });
 diff --git a/plugins/provider-claude-code/src/interactions.ts b/plugins/provider-claude-code/src/interactions.ts
-index 8e15a6ba93c0c57611e96435d29a85bed8f040de..978eb88f89fda7ebf086dd8dc0cfa83977b19feb 100644
+index faa1119c1cb2e7543b7b4e58f170c14e605b3d08..96d62ce3d5546d5615eb0724f1cc3b875b2b1212 100644
 --- a/plugins/provider-claude-code/src/interactions.ts
 +++ b/plugins/provider-claude-code/src/interactions.ts
 @@ -339,9 +339,10 @@ export function buildClaudeInteractiveResponse(
@@ -2269,7 +2244,7 @@ index c95ea0b882b190ab16ffb06993730f6734fa9b68..0294c4ed695a0859920767be4eeaa7f4
 +  });
 +});
 diff --git a/plugins/provider-codex/src/bridge/bridge.ts b/plugins/provider-codex/src/bridge/bridge.ts
-index 438e6190e57795f49a9c7333cdd03a91f4d11c7b..70a9361d6ea7ed8779b2fa2ab380c2ec81700e6f 100644
+index e09688a59286fc05c0a16bdd18fa41ab602f3087..7f95b0066c72215b0e292c7c077d7efd2c3bb410 100644
 --- a/plugins/provider-codex/src/bridge/bridge.ts
 +++ b/plugins/provider-codex/src/bridge/bridge.ts
 @@ -314,6 +314,21 @@ const CODEX_APP_SERVER_COMMAND_ENV = "BB_CODEX_BRIDGE_APP_SERVER_COMMAND";
@@ -2414,7 +2389,7 @@ index a16e8071a1645d427cd2896086eddbc88871b6d7..8061d96c63a00730c08758ee8e217119
      sessionContext = ctx;
      writeLine({
 diff --git a/plugins/provider-pi/src/bridge/bridge.ts b/plugins/provider-pi/src/bridge/bridge.ts
-index 0833d49a7a07fe416c6a10566da6717d1fa7b35a..384eeb22da22a3bc9a51021aab10b99d0bf1f01e 100644
+index f3ee093ccb97aac04b2c3491b1afdb6a198cce19..230e8bd4d4a354ee2201c3d8bfbfbcf7e16d4532 100644
 --- a/plugins/provider-pi/src/bridge/bridge.ts
 +++ b/plugins/provider-pi/src/bridge/bridge.ts
 @@ -7,6 +7,7 @@ import { join } from "node:path";
@@ -2427,7 +2402,7 @@ index 0833d49a7a07fe416c6a10566da6717d1fa7b35a..384eeb22da22a3bc9a51021aab10b99d
    PROVIDER_BRIDGE_PROTOCOL_VERSION,
 @@ -21,6 +22,7 @@ import {
    decodeBridgeJsonRpcResponse,
-   experimental_defineProviderBridge,
+   defineProviderBridge,
    initializeParamsSchema,
 +  pendingInteractionResolutionSchema,
    providerInstallationRunParamsSchema,
@@ -2712,7 +2687,7 @@ index 0833d49a7a07fe416c6a10566da6717d1fa7b35a..384eeb22da22a3bc9a51021aab10b99d
        return;
      }
 diff --git a/plugins/provider-pi/src/bridge/rpc-session.ts b/plugins/provider-pi/src/bridge/rpc-session.ts
-index 40f410b8c240a29d0d5501868ea49e6783c2c66f..42395c8450e543ccac26f4e5925e0537b85783bd 100644
+index 706da5368293c57358a95a714aea4b6b21b6932e..39c7237b54402705234e342d419518753a863084 100644
 --- a/plugins/provider-pi/src/bridge/rpc-session.ts
 +++ b/plugins/provider-pi/src/bridge/rpc-session.ts
 @@ -22,6 +22,7 @@ export interface PiRpcSessionOptions {
@@ -2735,7 +2710,7 @@ index 40f410b8c240a29d0d5501868ea49e6783c2c66f..42395c8450e543ccac26f4e5925e0537
  }
  
  export interface DynamicToolDefinition {
-@@ -346,6 +352,8 @@ export class PiRpcSession {
+@@ -347,6 +353,8 @@ export class PiRpcSession {
        env: buildProviderCliEnv({
          ...(this.options.shellEnvOverrides ?? {}),
          PI_BB_TOOLS_FILE: toolsFilePath,
@@ -2744,7 +2719,7 @@ index 40f410b8c240a29d0d5501868ea49e6783c2c66f..42395c8450e543ccac26f4e5925e0537
        }),
        args,
        onEvent: (event) => {
-@@ -1134,6 +1142,46 @@ export class PiRpcSession {
+@@ -1135,6 +1143,46 @@ export class PiRpcSession {
        );
        return;
      }
@@ -2792,10 +2767,10 @@ index 40f410b8c240a29d0d5501868ea49e6783c2c66f..42395c8450e543ccac26f4e5925e0537
        const reply = this.channelReplies.get(String(message.id));
        if (!reply) {
 diff --git a/plugins/provider-pi/src/declaration.ts b/plugins/provider-pi/src/declaration.ts
-index 9d942ad6fa5df95af18476ed9eb57baa3a84dbd1..308d0ac27752f5e935f40332d13279567ab06402 100644
+index 0f9a46d9c30460875a5ae1c3de268536d82e24d9..163e700d68422f8f71f4affc737244af9f002494 100644
 --- a/plugins/provider-pi/src/declaration.ts
 +++ b/plugins/provider-pi/src/declaration.ts
-@@ -21,7 +21,7 @@ export function piProviderDeclaration(): PluginProviderDeclaration {
+@@ -21,7 +21,7 @@ export function piProviderDeclaration(): ProviderDeclaration {
        supportsManualCompaction: true,
        supportsThreadArchive: false,
        supportsThreadRename: false,
@@ -2828,7 +2803,7 @@ index 830ee110774696314215b44e2b8f9a477f17da3d..0407c1a4b3d201b3c1ed150de73d90ec
 +  });
  });
 diff --git a/plugins/provider-pi/src/session-params.ts b/plugins/provider-pi/src/session-params.ts
-index badc3563153060a797ab8f8ba93691a70cccc07f..160776d28d5450d959ae073ae6a965ec230e5f6e 100644
+index afd4d5876b28fa64578478187f1dd566f36b8dda..0aa21340637f1a74dea7978a7b94f2ab7c6648c7 100644
 --- a/plugins/provider-pi/src/session-params.ts
 +++ b/plugins/provider-pi/src/session-params.ts
 @@ -2,9 +2,20 @@ import {
@@ -2837,7 +2812,7 @@ index badc3563153060a797ab8f8ba93691a70cccc07f..160776d28d5450d959ae073ae6a965ec
    type InstructionMode,
 +  type PermissionMode,
    type ReasoningLevel,
- } from "@get-bb/plugin-sdk/provider-bridge";
+ } from "@get-bb/plugin/provider-bridge";
  
 +export type PiRuntimePermissionMode = "accept-edits" | "full";
 +

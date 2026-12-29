@@ -1,0 +1,38 @@
+{
+  "name": "bb-plugin-mcp-connector",
+  "version": "0.1.0",
+  "description": "Connect remote MCP servers to every BB agent provider.",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.49",
+    "bbPluginSdk": ">=0.6.132"
+  },
+  "bb": {
+    "name": "MCP Connector [Experimental]",
+    "description": "Connect remote MCP servers to every BB agent provider, with OAuth and provider-independent agent tools.",
+    "branding": {
+      "icon": "Plug"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.132",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.3.0",
+    "typescript": "^5.7.0",
+    "vitest": "^4.0.0"
+  }
+}

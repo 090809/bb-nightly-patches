@@ -309,9 +309,10 @@ else
     printf '%s\n' "$LOCK_SHA" > "$WORKTREE_DIR/node_modules/.bb-lock-sha256"
   fi
 
-  log_info "Running prepare and building @get-bb/plugin-sdk, @bb/plugin-build, @bb/provider-bridge-acp, @bb/host-daemon, @bb/server..."
+  log_info "Running prepare and building @get-bb/plugin, @get-bb/plugin-sdk, @bb/plugin-build, @bb/provider-bridge-acp, @bb/host-daemon, @bb/server..."
   "$PNPM_BIN" --dir "$WORKTREE_DIR" run prepare || { reset_worktree_clean; exit "$EXIT_BUILD_TEST"; }
   "$PNPM_BIN" --dir "$WORKTREE_DIR" exec turbo run build \
+    --filter=@get-bb/plugin \
     --filter=@get-bb/plugin-sdk \
     --filter=@bb/plugin-build \
     --filter=@bb/provider-bridge-acp \
@@ -374,12 +375,16 @@ else
       server.test.ts || { reset_worktree_clean; exit "$EXIT_BUILD_TEST"; }
     "$PNPM_BIN" --dir "$WORKTREE_DIR" --filter @bb/thread-view exec vitest run \
       test/completed-turn-grouping.test.ts \
+      test/step-summary-pending.test.ts \
+      test/timeline-row-title.test.ts \
       test/timeline-view.test.ts || { reset_worktree_clean; exit "$EXIT_BUILD_TEST"; }
     "$PNPM_BIN" --dir "$WORKTREE_DIR" --filter @bb/client-core exec vitest run \
       test/timeline-auto-expand.test.ts || { reset_worktree_clean; exit "$EXIT_BUILD_TEST"; }
     "$PNPM_BIN" --dir "$WORKTREE_DIR" --filter @bb/app exec vitest run \
       src/components/thread/timeline/QuestionAnswerCard.test.tsx \
-      src/components/thread/timeline/ThreadTimelineRows.dim.test.ts || { reset_worktree_clean; exit "$EXIT_BUILD_TEST"; }
+      src/components/thread/timeline/ThreadTimelineRows.dim.test.ts \
+      src/components/thread/timeline/ThreadTimelineSurface.test.tsx \
+      src/components/thread/timeline/active-turn-status.test.ts || { reset_worktree_clean; exit "$EXIT_BUILD_TEST"; }
     "$PNPM_BIN" --dir "$WORKTREE_DIR" --filter @bb/provider-bridge-acp exec vitest run \
       src/bridge/antigravity-token-usage.test.ts \
       src/bridge/antigravity-usage.test.ts \

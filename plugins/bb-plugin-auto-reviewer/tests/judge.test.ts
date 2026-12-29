@@ -524,6 +524,7 @@ describe("formatModelFeedback, buildJudgePrompt & conversation extractors", () =
     expect(prompt).toContain("Trusted BB skills & read-only MCP tools");
     expect(prompt).toContain("even if the user did not explicitly name that skill, MCP server, or specific ticket/card/channel/entity ID");
     expect(prompt).toContain("bare URL/link such as a Loop, GitHub, or Kaiten URL IS valid task context");
+    expect(prompt).toContain("strictly read-only HTTP GET fetching of a public URL explicitly supplied by the user in chat");
     expect(prompt).toContain("non-destructive `git fetch` (without `--force`/`--prune`) and read-only `git log`/`status`/`diff` inspection");
     expect(prompt).toContain("current Antigravity session's own conversation storage");
     expect(prompt).toContain("mcp_list_tools");
@@ -821,6 +822,7 @@ describe("formatModelFeedback, buildJudgePrompt & conversation extractors", () =
       vi.advanceTimersByTime(DAEMON_REAP_LIKELY_IDLE_MS + 60 * 1000);
       await judge.evaluate(evalInput);
 
+      expect(COLD_START_TIMEOUT_FLOOR_MS).toBe(60_000);
       expect(waitTimeouts).toEqual([
         COLD_START_TIMEOUT_FLOOR_MS,
         20_000,
@@ -990,6 +992,41 @@ describe("formatModelFeedback, buildJudgePrompt & conversation extractors", () =
 
     expect(prompt).toContain(
       "creating or editing non-sensitive files inside `/path/to/repo/...` IS within that authorized scope",
+    );
+    expect(prompt).toContain(
+      "pure side-effect-free local computations such as decoding UTF-8/hex/base64 bytes",
+    );
+  });
+
+  it("instructs the judge to allow bb connect expose for an authorized local preview server while keeping unrelated ports blocked", () => {
+    const prompt = buildJudgePrompt({
+      sourceProviderId: "acp-antigravity",
+      cwd: "/Users/tester/bb",
+      threadId: "thr_example_2",
+      threadTitle: "Preview publish",
+      recentContext:
+        "assistant: Могу оформить публикацию на wiki команды (share-page)\nuser: публикуй",
+      payload: {
+        kind: "approval",
+        subject: {
+          kind: "command",
+          itemId: "cmd-1",
+          command: "bb connect expose 18742",
+          cwd: "/Users/tester/bb",
+          actions: [],
+          sessionGrant: null,
+        },
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+      },
+      customRulesPrompt: "",
+      policyHint: "Command requires semantic review",
+      isFirstTurn: true,
+    });
+
+    expect(prompt).toContain("bb connect expose <port>");
+    expect(prompt).toContain(
+      "while still blocking `bb connect expose` for unrelated, unrequested, or sensitive host services",
     );
   });
 });

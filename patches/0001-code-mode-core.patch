@@ -61,10 +61,10 @@ index 944838f2ce83d59405f0497815a70a115ded301f..9ecd697c11b603f4668a759ff4b5e990
  }
 diff --git a/apps/server/src/services/plugins/dynamic-tool-dispatch.ts b/apps/server/src/services/plugins/dynamic-tool-dispatch.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..6e5d41b144f9577dbe76a83132c0c214b20938fa
+index 0000000000000000000000000000000000000000..b4272fdc2e4cd120a6c152a46654fa72c71cc859
 --- /dev/null
 +++ b/apps/server/src/services/plugins/dynamic-tool-dispatch.ts
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,185 @@
 +import { randomUUID } from "node:crypto";
 +import type { EnvironmentRow } from "@bb/db";
 +import type { DynamicTool, Thread, ToolCallResponse } from "@bb/domain";
@@ -145,7 +145,7 @@ index 0000000000000000000000000000000000000000..6e5d41b144f9577dbe76a83132c0c214
 +    fallbackSelection({ currentTool: args.currentTool });
 +  return selection.flatMap((entry) => {
 +    if (entry.pluginId === null) return [entry];
-+    const owner = findPluginAgentTool(entry.tool.name);
++    const owner = findPluginAgentTool(entry.tool.name, args.threadId);
 +    return owner?.pluginId === entry.pluginId ? [entry] : [];
 +  });
 +}
@@ -170,7 +170,7 @@ index 0000000000000000000000000000000000000000..6e5d41b144f9577dbe76a83132c0c214
 +
 +function toolContext(
 +  deps: AppDeps,
-+  args: Omit<DispatchDynamicToolCallArgs, "input" | "toolName" | "callId"> & {
++  args: Omit<DispatchDynamicToolCallArgs, "input" | "toolName"> & {
 +    currentTool: { pluginId: string; record: PluginAgentToolRecord };
 +  },
 +): PluginAgentToolContext {
@@ -183,6 +183,7 @@ index 0000000000000000000000000000000000000000..6e5d41b144f9577dbe76a83132c0c214
 +  return {
 +    threadId: args.thread.id,
 +    projectId: args.thread.projectId,
++    callId: args.callId,
 +    signal: args.signal,
 +    experimental_dynamicTools: {
 +      list,
@@ -220,7 +221,7 @@ index 0000000000000000000000000000000000000000..6e5d41b144f9577dbe76a83132c0c214
 +    });
 +  }
 +
-+  const pluginTool = findPluginAgentTool(args.toolName);
++  const pluginTool = findPluginAgentTool(args.toolName, args.thread.id);
 +  if (!pluginTool) return failedResponse(`Unsupported tool: ${args.toolName}`);
 +
 +  return requirePluginToolCallRegistry().run({
@@ -324,7 +325,7 @@ index b3ea4eaad9de390e6ecf2ed7f83f0b8c47911641..bb35e3ae10c234ccec44de9027ad0069
    threadIds: readonly string[],
    reason: string,
 diff --git a/apps/server/src/services/threads/thread-lifecycle.ts b/apps/server/src/services/threads/thread-lifecycle.ts
-index 857298546af10aa587a85080ede74522dac5ff74..a9898f07557b223d54542598202ce1499e0c6fd4 100644
+index fdb3c9404dc6f42c1bd0f81d79d102fb556fae89..9742f1643ce37008ef361860397b5992703c3b53 100644
 --- a/apps/server/src/services/threads/thread-lifecycle.ts
 +++ b/apps/server/src/services/threads/thread-lifecycle.ts
 @@ -95,7 +95,10 @@ import { cancelAbandonedProviderCreations } from "./thread-environment-providers
@@ -339,7 +340,7 @@ index 857298546af10aa587a85080ede74522dac5ff74..a9898f07557b223d54542598202ce149
  import { preservePathPluginsInside } from "../plugins/path-plugin-preservation.js";
  import { joinHostPathSegments } from "../lib/host-path.js";
  import type {
-@@ -526,6 +529,7 @@ export function requestThreadStorageDeletion(
+@@ -538,6 +541,7 @@ export function requestThreadStorageDeletion(
      reason: "thread-deleted",
    });
    abortPluginToolCallsForThreads([thread.id], "thread-deleted");
@@ -347,7 +348,7 @@ index 857298546af10aa587a85080ede74522dac5ff74..a9898f07557b223d54542598202ce149
    const host =
      environment === null ? null : getHost(deps.db, environment.hostId);
    if (
-@@ -1183,6 +1187,7 @@ function finalizeDeletedThreadInTransaction(
+@@ -1195,6 +1199,7 @@ function finalizeDeletedThreadInTransaction(
    deps: ThreadLifecycleTransactionDeps,
    thread: NonNullable<ReturnType<typeof getThread>>,
  ): void {
@@ -356,10 +357,10 @@ index 857298546af10aa587a85080ede74522dac5ff74..a9898f07557b223d54542598202ce149
    if (thread.environmentId !== null && thread.storageDeletedAt === null) {
      return;
 diff --git a/apps/server/src/services/threads/thread-runtime-config.ts b/apps/server/src/services/threads/thread-runtime-config.ts
-index bcab3fb74dcd210ca01cb4e16f5582bf2af65df3..3773c14f514ad4a8b5978cdd6bde24c45a74500e 100644
+index 4ceca0adbc94df6a081ee9376dca7c6de3f6e680..e25ba9cfe019f26111d6bb804e322f5a5b4474af 100644
 --- a/apps/server/src/services/threads/thread-runtime-config.ts
 +++ b/apps/server/src/services/threads/thread-runtime-config.ts
-@@ -48,9 +48,14 @@ import {
+@@ -50,9 +50,14 @@ import {
  import { resolveDeprecatedWorkspaceProvisionType } from "../environments/environment-response.js";
  import { markTurnTraceSpan } from "../system/turn-trace.js";
  import { sliceUtf16Head } from "@bb/text-utils";
@@ -374,7 +375,7 @@ index bcab3fb74dcd210ca01cb4e16f5582bf2af65df3..3773c14f514ad4a8b5978cdd6bde24c4
  
  export interface ThreadRuntimeCommandEnvironment {
    hostId: string;
-@@ -262,6 +267,56 @@ export async function resolveThreadRuntimeCommandConfig(
+@@ -271,6 +276,56 @@ export async function resolveThreadRuntimeCommandConfig(
      throw new ApiError(404, "host_not_found", "Host not found");
    }
  
@@ -431,7 +432,7 @@ index bcab3fb74dcd210ca01cb4e16f5582bf2af65df3..3773c14f514ad4a8b5978cdd6bde24c4
    const candidateFolders = listEnvironmentExtraFolderPaths(deps.db, {
      additionalPaths: environment.additionalPaths,
      hostId: args.environment.hostId,
-@@ -434,6 +489,10 @@ export async function resolveThreadRuntimeCommandConfig(
+@@ -456,6 +511,10 @@ export async function resolveThreadRuntimeCommandConfig(
      threadId: args.thread.id,
    });
    markTurnTraceSpan("runtimeConfig.built");
@@ -633,7 +634,7 @@ index aca3ca04067ec07f3681ef80909d809083976d65..9ad6a45b1ace04e39583628e0ec07449
      await withTestHarness(async (harness) => {
        const { session, thread } = seedIdleProviderThread(harness, 2);
 diff --git a/apps/server/test/services/plugins/plugin-agent-tools.test.ts b/apps/server/test/services/plugins/plugin-agent-tools.test.ts
-index 7e70ace9e525bfacef3acf459bcbe8a6cf95c207..fdbe21b7f7cbf25b1050202deb30e91cbd7e240c 100644
+index e9073364b0393bb0ed765f1c679cbf281849b693..de5eca43bfde824eb3b5ea9782cf2fdb7d9a9f44 100644
 --- a/apps/server/test/services/plugins/plugin-agent-tools.test.ts
 +++ b/apps/server/test/services/plugins/plugin-agent-tools.test.ts
 @@ -6,6 +6,7 @@ import { z } from "zod";
@@ -643,7 +644,7 @@ index 7e70ace9e525bfacef3acf459bcbe8a6cf95c207..fdbe21b7f7cbf25b1050202deb30e91c
 +import { hostDaemonCommandSchema } from "@bb/host-daemon-contract";
  import type { Logger } from "@bb/logger";
  import { RESERVED_AGENT_TOOL_NAMES } from "@get-bb/plugin-sdk/internal/host-policy";
- import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+ import { createAiServices } from "../../../src/services/ai/ai-services.js";
 @@ -18,6 +19,7 @@ import {
    buildThreadStartCommand,
    prepareTurnSubmitCommandPayload,
@@ -666,23 +667,23 @@ index 7e70ace9e525bfacef3acf459bcbe8a6cf95c207..fdbe21b7f7cbf25b1050202deb30e91c
  async function writePlugin(
    dir: string,
    options: { name: string; serverSource: string },
-@@ -179,6 +188,7 @@ describe("bb.agents.registerTool", () => {
-       threadId: "thr_1",
+@@ -180,6 +189,7 @@ describe("bb.agents.registerTool", () => {
        projectId: "proj_1",
+       callId: "call_1",
        signal: new AbortController().signal,
 +      experimental_dynamicTools: unsupportedDynamicTools,
      };
      const alpha = service.findAgentTool("alpha_tool")!;
      await expect(
-@@ -266,6 +276,7 @@ describe("bb.agents.registerTool", () => {
-       threadId: "thr_1",
+@@ -268,6 +278,7 @@ describe("bb.agents.registerTool", () => {
        projectId: "proj_1",
+       callId: "call_1",
        signal: new AbortController().signal,
 +      experimental_dynamicTools: unsupportedDynamicTools,
      };
      const found = service.findAgentTool("search_issues")!;
      await expect(
-@@ -1246,3 +1257,333 @@ describe("internal tool-call dispatch to plugin tools", () => {
+@@ -1249,3 +1260,333 @@ describe("internal tool-call dispatch to plugin tools", () => {
      });
    });
  });
@@ -1017,10 +1018,10 @@ index 7e70ace9e525bfacef3acf459bcbe8a6cf95c207..fdbe21b7f7cbf25b1050202deb30e91c
 +  });
 +});
 diff --git a/docs/api_to_audit.md b/docs/api_to_audit.md
-index 5a19f5def3b026446010317a06e12cc553fb5303..d3e8bf6f9499371fef45650d4754e2967d41c371 100644
+index 5732ba68a4ac37b6d292e9a7bcf47eb703d61f5b..acc99e51779715057139a2f8e4d8f1256f3168b0 100644
 --- a/docs/api_to_audit.md
 +++ b/docs/api_to_audit.md
-@@ -1152,6 +1152,15 @@ can no longer change, and `threads.experimental_export` still reads it.
+@@ -1628,6 +1628,15 @@ can no longer change, and `threads.experimental_export` still reads it.
  purge, including the deletes a user makes. Plugin caller: Storage & retention
  keeps a copy of the threads it moves to cold storage.
  
@@ -1036,7 +1037,7 @@ index 5a19f5def3b026446010317a06e12cc553fb5303..d3e8bf6f9499371fef45650d4754e296
  Docs: `backend-events.md`, `backend-sdk.md`.
  
  **Audit before stabilizing.**
-@@ -1552,6 +1561,35 @@ too (today only timeline rows are). Settle whether a row persisted with a
+@@ -2028,6 +2037,35 @@ too (today only timeline rows are). Settle whether a row persisted with a
  namespaced glyph should ever be rewritten when the plugin renames or removes
  the icon; today it simply falls back.
  
@@ -1073,10 +1074,10 @@ index 5a19f5def3b026446010317a06e12cc553fb5303..d3e8bf6f9499371fef45650d4754e296
  
  **Kept experimental (2026-08-22).** Drop the legacy input and settle the image
 diff --git a/packages/plugin-sdk/src/__tests__/public-types.test.ts b/packages/plugin-sdk/src/__tests__/public-types.test.ts
-index bd657a65164f9ddbeb599c8b7e492c13add6052b..54c300881234a55c3b67055205f25b0926776165 100644
+index 1bacb574eb40823a4642b0870f4c13208471b22f..cdd1ec1533068eabf0fbafa72c997363b6128b74 100644
 --- a/packages/plugin-sdk/src/__tests__/public-types.test.ts
 +++ b/packages/plugin-sdk/src/__tests__/public-types.test.ts
-@@ -37,6 +37,8 @@ type ExpectedBbPluginApiKey =
+@@ -40,6 +40,8 @@ type ExpectedBbPluginApiKey =
  
  const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
    "BbPluginApi",
@@ -1085,7 +1086,7 @@ index bd657a65164f9ddbeb599c8b7e492c13add6052b..54c300881234a55c3b67055205f25b09
    "MessageDispatchHookContext",
    "MessageDispatchHookDecision",
    "PluginAgents",
-@@ -72,6 +74,8 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
+@@ -75,6 +77,8 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
    "PluginDispatchExecution",
    "PluginDispatchExecutionSources",
    "PluginDispatchInput",
@@ -1095,7 +1096,7 @@ index bd657a65164f9ddbeb599c8b7e492c13add6052b..54c300881234a55c3b67055205f25b09
    "ExperimentalPluginWebSocket",
    "ExperimentalPluginWebSocketContext",
 diff --git a/packages/plugin-sdk/src/backend-contract.ts b/packages/plugin-sdk/src/backend-contract.ts
-index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843377b0d75 100644
+index 5e9990d6bb39af7da1c9ec07f9ebf908a678ad0d..b5ce4ec5a01150889b23e429e038b860b485c706 100644
 --- a/packages/plugin-sdk/src/backend-contract.ts
 +++ b/packages/plugin-sdk/src/backend-contract.ts
 @@ -1,4 +1,6 @@
@@ -1105,7 +1106,7 @@ index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843
    EnvironmentRemoval,
    Environment,
    Host,
-@@ -799,6 +801,33 @@ export interface MessageDispatchHookContext {
+@@ -823,6 +825,33 @@ export interface MessageDispatchHookContext {
    parentThreadId: string | null;
  }
  
@@ -1139,7 +1140,7 @@ index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843
  /**
   * The hooks a plugin can answer, each mapping its key to the context core
   * hands the handler and the decision core acts on. `on()` and the handler type
-@@ -814,6 +843,9 @@ export interface MessageDispatchHookContext {
+@@ -838,6 +867,9 @@ export interface MessageDispatchHookContext {
   *
   * `thread.delete_finalize` runs before core finishes deleting a thread by
   * removing its rows from the database, so a plugin can copy the thread first.
@@ -1149,7 +1150,7 @@ index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843
   */
  export interface PluginHookSignatures {
    "message.dispatch": {
-@@ -824,6 +856,10 @@ export interface PluginHookSignatures {
+@@ -848,6 +880,10 @@ export interface PluginHookSignatures {
      context: ThreadDeleteFinalizeHookContext;
      decision: ThreadDeleteFinalizeHookDecision;
    };
@@ -1160,7 +1161,7 @@ index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843
  }
  
  /**
-@@ -1257,10 +1293,27 @@ export type PluginAgentToolResult =
+@@ -1282,10 +1318,27 @@ export type PluginAgentToolResult =
    | string
    | { content: PluginAgentToolContentPart[]; isError?: boolean };
  
@@ -1186,10 +1187,10 @@ index 5c4fb2ad2687729383430380c70bcfe5f5185642..bebb20b1f67273cc5d94eaf3d08e8843
 +  /** Discover and call the dynamic tools selected for this thread. Nested plugin calls share this context's cancellation and detached-result lifecycle. */
 +  readonly experimental_dynamicTools: PluginDynamicTools;
    /**
-    * Aborts when the tool-call request is cancelled, the thread is stopped or
-    * deleted, or this plugin is disposed. Opening a form with `bb.ui.requestInput`
+    * The id of this call's timeline row: the `callId` an
+    * `experimental_timelineRenderer` component receives for that row. Use it
 diff --git a/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts b/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts
-index aefe9fd8edca3f4d0ff14313bb9cfc3175e6a0ed..f63018fe726f48367ffeb9b0dde800f6cd3f6644 100644
+index 7fc623ba0221b1edbbe37a052ffc337f909a68fa..58270360c5177b6ba41e9e4ac2f2692206177eee 100644
 --- a/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts
 +++ b/packages/plugin-sdk/src/testing/__tests__/fake-plugin-host.test.ts
 @@ -1214,6 +1214,74 @@ describe("agent tools", () => {
@@ -1268,26 +1269,18 @@ index aefe9fd8edca3f4d0ff14313bb9cfc3175e6a0ed..f63018fe726f48367ffeb9b0dde800f6
      const { bb } = createFakePluginHost({
        pluginId: "tooled",
 diff --git a/packages/plugin-sdk/src/testing/fake-plugin-host.ts b/packages/plugin-sdk/src/testing/fake-plugin-host.ts
-index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41eaa5f8a2 100644
+index 538752172225f0710f7a5108b6434233e5e05e4c..0482318e1ee024832159f94385c7f7c32ea7eae1 100644
 --- a/packages/plugin-sdk/src/testing/fake-plugin-host.ts
 +++ b/packages/plugin-sdk/src/testing/fake-plugin-host.ts
-@@ -1043,6 +1043,7 @@ function createFakePluginHostInternal(
+@@ -1061,6 +1061,7 @@ function createFakePluginHostInternal(
  
    // --- agents ---
    const agentTools: FakeAgentToolRecord[] = [];
 +  const selectedAgentTools = new Map<string, FakeAgentToolRecord[]>();
    const providerRegistrations: NormalizedPluginProviderDeclaration[] = [];
-   const providerEnvResolvers = new Map<
-     string,
-@@ -1349,6 +1350,7 @@ function createFakePluginHostInternal(
-   } = {
-     "message.dispatch": null,
-     "thread.delete_finalize": null,
-+    "interaction.approval": null,
-   };
-   const environmentCompositions = new Map<
-     string,
-@@ -1803,6 +1805,96 @@ function createFakePluginHostInternal(
+   const registry = createContributionRegistry(assertLive);
+   const { records: contributions } = registry;
+@@ -1880,6 +1881,96 @@ function createFakePluginHostInternal(
      invalidated = true;
    }
  
@@ -1307,13 +1300,13 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
 +  }
 +
 +  function makeAgentToolContext(
-+    record: FakeAgentToolRecord,
-+    ids: { threadId: string; projectId: string },
++    record: FakeAgentToolRecord | null,
++    ids: { threadId: string; projectId: string; callId: string },
 +    signal: AbortSignal,
 +    dynamicTools?: PluginAgentToolContext["experimental_dynamicTools"],
 +  ): PluginAgentToolContext {
 +    const list = async () =>
-+      (selectedAgentTools.get(ids.threadId) ?? [record]).map((tool) => ({
++      (selectedAgentTools.get(ids.threadId) ?? (record ? [record] : [])).map((tool) => ({
 +        name: tool.name,
 +        description: tool.description,
 +        inputSchema: tool.inputSchema,
@@ -1384,13 +1377,41 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
    const harness: FakePluginHarness = {
      get behavior() {
        return this;
-@@ -2360,20 +2452,29 @@ function createFakePluginHostInternal(
+@@ -2478,12 +2569,20 @@ function createFakePluginHostInternal(
+     async callAgentTool(name, input, ctx) {
+       const record = agentTools.find((tool) => tool.name === name);
+       if (!record && toolSource !== null && sourceToolNames.has(name)) {
+-        return toolSource.execute(name, input, {
+-          threadId: ctx?.threadId ?? "thread-test",
+-          projectId: ctx?.projectId ?? "project-test",
+-          callId: ctx?.callId ?? "call-test",
+-          signal: ctx?.signal ?? new AbortController().signal,
+-        });
++        return toolSource.execute(
++          name,
++          input,
++          makeAgentToolContext(
++            null,
++            {
++              threadId: ctx?.threadId ?? "thread-test",
++              projectId: ctx?.projectId ?? "project-test",
++              callId: ctx?.callId ?? "call-test",
++            },
++            ctx?.signal ?? new AbortController().signal,
++            ctx?.experimental_dynamicTools,
++          ),
++        );
+       }
+       if (!record) {
+         throw new Error(`no agent tool "${name}" is registered`);
+@@ -2494,21 +2593,30 @@ function createFakePluginHostInternal(
            `tool "${name}" arguments are invalid: ${parsed.error}`,
          );
        }
 -      return record.execute(parsed.value, {
 -        threadId: ctx?.threadId ?? "thread-test",
 -        projectId: ctx?.projectId ?? "project-test",
+-        callId: ctx?.callId ?? "call-test",
 -        signal: ctx?.signal ?? new AbortController().signal,
 -      });
 +      return record.execute(
@@ -1400,6 +1421,7 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
 +          {
 +            threadId: ctx?.threadId ?? "thread-test",
 +            projectId: ctx?.projectId ?? "project-test",
++            callId: ctx?.callId ?? "call-test",
 +          },
 +          ctx?.signal ?? new AbortController().signal,
 +          ctx?.experimental_dynamicTools,
@@ -1408,7 +1430,7 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
      },
  
      async resolveAgentConfiguration(context) {
-       if (agentConfigurationProvider === null) {
+       if (contributions.agentConfigurationProvider === null) {
 -        return {
 +        const result = {
            tools: [...agentTools],
@@ -1420,8 +1442,8 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
        }
        const pluginMetadata = deepFreezePluginMetadata(
          validatePluginMetadata(context.pluginMetadata ?? {}),
-@@ -2386,7 +2487,7 @@ function createFakePluginHostInternal(
-           value: agentConfigurationProvider({ ...context, pluginMetadata }),
+@@ -2524,7 +2632,7 @@ function createFakePluginHostInternal(
+           }),
          });
          const selectedTools = new Set(normalized.toolIds);
 -        return {
@@ -1429,7 +1451,7 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
            tools: agentTools
              .filter((tool) => selectedTools.has(tool.name))
              .map((tool) => {
-@@ -2400,8 +2501,11 @@ function createFakePluginHostInternal(
+@@ -2538,8 +2646,11 @@ function createFakePluginHostInternal(
            skills: normalized.skillIds,
            instructions: normalized.instructions,
          };
@@ -1442,10 +1464,10 @@ index 69285ab283c02d23829edf31d2452ca26aa8069b..d107c5d3e2516541e1a91298ca808a41
        }
      },
 diff --git a/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md b/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md
-index ecb20eac7315169efb54a84126ece3a760d089aa..b93c688e4eb8e33ca95415ce2be5a8c13be0715a 100644
+index 0a4ebc5bbc490e4af99283851ec143891e9f51e0..b8db15a385941cbddb40f7b361027627ea6dcf62 100644
 --- a/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md
 +++ b/plugins/bb-guide/skills/bb-plugin-authoring/references/backend-cli-agents.md
-@@ -216,6 +216,34 @@ become a tool error, not a plugin crash) or a plain JSON-schema object
+@@ -217,6 +217,34 @@ become a tool error, not a plugin crash) or a plain JSON-schema object
  execution duplicate registrations are rejected; across plugins the earlier
  plugin wins and yours is dropped with the reason in your status detail.
  
@@ -1481,7 +1503,7 @@ index ecb20eac7315169efb54a84126ece3a760d089aa..b93c688e4eb8e33ca95415ce2be5a8c1
  pending and completed states (each limited to 80 characters; a longer label
  rejects the registration), `icon` a host glyph name or one of this plugin's
 diff --git a/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md b/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md
-index beb905979ac3d528437c139b34e581160af4474b..8c3823b993e59233e1816737e9da2b86411497ca 100644
+index bb860f6ccf240348e6e0acee1d807778a08d032c..954451753ed1fae5204f66cd5e9d32655bef3787 100644
 --- a/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md
 +++ b/plugins/bb-guide/skills/bb-plugin-authoring/references/testing.md
 @@ -92,6 +92,13 @@ await harness.behavior.experimental_emitHostWorkerExit("host-test");
@@ -1499,10 +1521,10 @@ index beb905979ac3d528437c139b34e581160af4474b..8c3823b993e59233e1816737e9da2b86
  `makeMessageDispatchHookContext`, `makeHostResponse`, `makeThreadResponse`,
  `makeQueueEntry`, and `makeTurnFailedEvent` fixtures return complete
 diff --git a/plugins/plugin-api-docs/src/surfaces.ts b/plugins/plugin-api-docs/src/surfaces.ts
-index fe844c9a0e7efd67e07ab281cd6660f031e4f13e..ca41c6d7c2727cc69b194dc370a839a00b5d07e5 100644
+index 5e43dc7a271c38ede8849be9069403d33aed4433..7ef497e378de6baa33efa173981c7e24f91586e2 100644
 --- a/plugins/plugin-api-docs/src/surfaces.ts
 +++ b/plugins/plugin-api-docs/src/surfaces.ts
-@@ -1242,11 +1242,14 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
+@@ -1269,11 +1269,14 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
          bullets: [
            "Give agents native tools that work like bb's built-in ones",
            "Choose per thread which tools and skills are available",
@@ -1517,7 +1539,7 @@ index fe844c9a0e7efd67e07ab281cd6660f031e4f13e..ca41c6d7c2727cc69b194dc370a839a0
            "PluginRowPresentation",
            "PluginRowLabels",
          ],
-@@ -1453,6 +1456,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
+@@ -1501,6 +1504,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
            "MessageDispatchHookContext",
            "PluginDispatchEnvironmentIntent",
            "MessageDispatchHookDecision",

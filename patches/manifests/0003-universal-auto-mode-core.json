@@ -1,8 +1,8 @@
 {
   "id": "universal-auto-mode-core",
   "patchFile": "0003-universal-auto-mode-core.patch",
-  "patchSha256": "0830b37777bfa0822dde55be31eb6bf1740aed7e3af538073e3c0f83dfb1a980",
-  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "patchSha256": "a9de060c66cf8d8d3a67c80d24bb13d185804620afc86cdfb7cb63fd3a506a80",
+  "originBaseCommit": "bdbcd145556e7cabee9e521b044bb5a3c570616c",
   "ownedPaths": [
     "apps/app/src/views/thread-detail/ThreadDetailPromptArea.tsx",
     "apps/cli/src/commands/thread/actions.ts",
@@ -10,7 +10,6 @@
     "apps/server/src/routes/threads/base.ts",
     "apps/server/src/services/interactions/approval-hooks.ts",
     "apps/server/src/services/interactions/pending-interactions.ts",
-    "apps/server/src/services/plugins/plugin-api.ts",
     "apps/server/src/services/threads/thread-commands.ts",
     "apps/server/src/services/threads/thread-execution-plan.ts",
     "apps/server/src/services/threads/thread-permission-override.ts",
@@ -26,6 +25,7 @@
     "apps/server/test/threads/system-notice-dispatch.test.ts",
     "apps/server/test/threads/turn-failed-retry.test.ts",
     "packages/domain/src/pending-interactions.ts",
+    "packages/plugin-sdk/src/internal/host-policy.ts",
     "packages/sdk/src/areas/threads.ts",
     "packages/server-contract/src/api/threads.ts",
     "plugins/provider-acp/src/declaration.ts",

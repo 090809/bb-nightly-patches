@@ -1,8 +1,8 @@
 {
   "id": "remote-file-and-script-cli",
   "patchFile": "0006-remote-file-and-script-cli.patch",
-  "patchSha256": "39e02dbe271c4b27334834f0995e481b5b20b81a24b3babcd6f28e858b6305f5",
-  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "patchSha256": "2eabc11d52e094fddca00475690645fe97fb5c4196119facae57d4bd5c0bf710",
+  "originBaseCommit": "bdbcd145556e7cabee9e521b044bb5a3c570616c",
   "ownedPaths": [
     "apps/cli/src/__tests__/command-output/file.test.ts",
     "apps/cli/src/__tests__/command-output/terminal-script.test.ts",

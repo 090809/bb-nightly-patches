@@ -393,7 +393,7 @@ export default async function plugin(bb: BbPluginApi) {
 
     const environments = await bb.sdk.environments.list({
       projectId: project.id,
-      limit: 100,
+      limit: 200,
     });
     const env = args.environmentId
       ? environments.find((e) => e.id === args.environmentId)

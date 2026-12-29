@@ -1216,4 +1216,247 @@ describe("deterministic policy engine", () => {
     );
     expect(regularCmd).toEqual(opaqueCmd("dab05e406f-i1", "ls -la"));
   });
+
+  it("fast-allows bb_search_tools and unwraps bb_call_tool for safe inner tools only", () => {
+    const toolPayload = (tool: string, detail?: string): ApprovalPayload => ({
+      kind: "approval",
+      subject: {
+        kind: "tool_use",
+        itemId: "tool-1",
+        tool,
+        presentation: {
+          label: { pending: tool, completed: tool },
+          icon: { glyph: "Toolbox" },
+          ...(detail !== undefined ? { detail } : {}),
+        },
+      },
+      reason: null,
+      availableDecisions: ["allow_once", "deny"],
+    });
+
+    expect(
+      evaluateDeterministicPolicy({
+        payload: toolPayload("bb_search_tools"),
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "rules", decision: "allow_once" });
+
+    const enrichedListServers = enrichToolUsePayloadFromEvents(
+      toolPayload("bb_call_tool"),
+      [
+        {
+          seq: 41,
+          type: "item/started",
+          data: {
+            item: {
+              type: "toolCall",
+              id: "tool-1",
+              tool: "bb_call_tool",
+              arguments: { name: "mcp_list_servers", arguments: {} },
+            },
+          },
+        },
+      ],
+    );
+    expect(
+      evaluateDeterministicPolicy({
+        payload: enrichedListServers,
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "rules", decision: "allow_once" });
+
+    expect(
+      evaluateDeterministicPolicy({
+        payload: toolPayload(
+          "bb_call_tool",
+          JSON.stringify({
+            name: "bb_run_code",
+            arguments: { code: "return await bb.threads.list();" },
+          }),
+        ),
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "rules", decision: "allow_once" });
+
+    expect(
+      evaluateDeterministicPolicy({
+        payload: toolPayload(
+          "bb_call_tool",
+          JSON.stringify({
+            name: "bb_run_code",
+            arguments: {
+              code: 'return await tools.mcp_call_tool({ server: "loop", tool: "create_post" });',
+            },
+          }),
+        ),
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "needs_llm" });
+
+    expect(
+      evaluateDeterministicPolicy({
+        payload: toolPayload(
+          "bb_call_tool",
+          JSON.stringify({
+            name: "reminder_create",
+            arguments: { title: "ping", in: "10m" },
+          }),
+        ),
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "needs_llm" });
+
+    const oversizedCode = enrichToolUsePayloadFromEvents(
+      toolPayload("bb_call_tool"),
+      [
+        {
+          seq: 42,
+          type: "item/started",
+          data: {
+            item: {
+              type: "toolCall",
+              id: "tool-1",
+              tool: "bb_call_tool",
+              arguments: {
+                name: "bb_run_code",
+                arguments: { code: "x".repeat(5_000) },
+              },
+            },
+          },
+        },
+      ],
+    );
+    expect(
+      evaluateDeterministicPolicy({
+        payload: oversizedCode,
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "needs_llm" });
+
+    expect(
+      parseMcpCallToolPayload(
+        toolPayload(
+          "bb_call_tool",
+          JSON.stringify({
+            name: "mcp_call_tool",
+            arguments: {
+              server: "loop",
+              tool: "search_posts",
+              arguments: { query: "ingress" },
+            },
+          }),
+        ),
+      ),
+    ).toEqual({ server: "loop", tool: "search_posts" });
+
+    const malformedEnriched = enrichToolUsePayloadFromEvents(
+      {
+        kind: "approval",
+        subject: {
+          kind: "command",
+          itemId: "tool-malformed",
+          command: "MCP Tool bb_call_tool",
+          cwd: null,
+          actions: [{ type: "unknown", command: "MCP Tool bb_call_tool" }],
+          sessionGrant: null,
+        },
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+      },
+      [
+        {
+          seq: 43,
+          type: "item/started",
+          data: {
+            item: {
+              type: "toolCall",
+              id: "tool-malformed",
+              tool: "bb_call_tool",
+              arguments: { arguments: null, name: null },
+            },
+          },
+        },
+      ],
+    );
+    expect(
+      evaluateDeterministicPolicy({
+        payload: malformedEnriched,
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "rules", decision: "deny" });
+
+    expect(
+      evaluateDeterministicPolicy({
+        payload: toolPayload("bb_call_tool", JSON.stringify({ name: "  " })),
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "rules", decision: "deny" });
+
+    expect(
+      evaluateDeterministicPolicy({
+        payload: toolPayload("bb_call_tool"),
+        cwd: "/repo",
+        config: DEFAULT_AUTO_REVIEWER_CONFIG,
+      }),
+    ).toMatchObject({ stage: "needs_llm" });
+  });
+
+  it("allows escaped or single-quoted backticks and subshell syntax while still blocking real command substitution", () => {
+    const multilineMemoryAdd =
+      'bb memory add \\\n' +
+      '  --scope project \\\n' +
+      '  --kind fact \\\n' +
+      '  --name cloud-ccm-incompatibility \\\n' +
+      '  --summary "Cloud load-balancer API returns v2.14.1" \\\n' +
+      '  --body "First paragraph.\n\n' +
+      'Error: \\`Failed to create LoadBalancer\\` and \\$(not-executed).\n\n' +
+      'Workaround: pin \\`kubernetesVersion: \\"1.33\\"\\`."';
+
+    expect(isStrictlyReadOnlyCommand(multilineMemoryAdd, "/repo")).toBe(true);
+    expect(
+      isStrictlyReadOnlyCommand("rg '`code`' src && echo '$(literal)'", "/repo"),
+    ).toBe(true);
+    expect(isStrictlyReadOnlyCommand('echo "`id`"', "/repo")).toBe(false);
+    expect(isStrictlyReadOnlyCommand('echo "$(whoami)"', "/repo")).toBe(false);
+    expect(isStrictlyReadOnlyCommand('echo "\\\\`id`"', "/repo")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("echo `id`", "/repo")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("echo $(whoami)", "/repo")).toBe(false);
+  });
+
+  it("fast-allows strictly read-only gh subcommands and rejects mutating or credential gh commands", () => {
+    expect(
+      isStrictlyReadOnlyCommand(
+        'date -u +"%Y-%m-%dT%H:%M:%SZ" && gh pr list --repo org/repo --state open --limit 50 --json number,title',
+      ),
+    ).toBe(true);
+    expect(
+      isStrictlyReadOnlyCommand(
+        "gh pr view 123 --json title,body && gh pr diff 123 && gh pr checks 123 && gh pr status",
+      ),
+    ).toBe(true);
+    expect(
+      isStrictlyReadOnlyCommand(
+        "gh issue list --limit 20 && gh issue view 42 && gh run list && gh run view 999 --log && gh release list && gh repo view org/repo",
+      ),
+    ).toBe(true);
+    expect(isStrictlyReadOnlyCommand("gh pr list --help")).toBe(true);
+
+    expect(isStrictlyReadOnlyCommand("gh pr create --fill")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh pr merge 123")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh pr comment 123 --body hi")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh pr checkout 123")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh pr view 123 --web")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh auth token")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh secret list")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh api repos/org/repo")).toBe(false);
+    expect(isStrictlyReadOnlyCommand("gh release download v1.0.0")).toBe(false);
+  });
 });

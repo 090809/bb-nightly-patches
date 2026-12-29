@@ -52,8 +52,10 @@ FIXTURE_STATE="$TMP_ROOT/state-root"
 FIXTURE_APP="$TMP_ROOT/bb.app"
 FIXTURE_NODE_MODULES="$FIXTURE_APP/Contents/Resources/app.asar.unpacked/node_modules"
 
-mkdir -p "$FIXTURE_REPO/bin" "$FIXTURE_REPO/patches/manifests" "$FIXTURE_REPO/plugins/bb-plugin-code-mode"
+mkdir -p "$FIXTURE_REPO/bin" "$FIXTURE_REPO/patches/manifests" "$FIXTURE_REPO/plugins/bb-plugin-code-mode" "$FIXTURE_REPO/config/antigravity/agents/bb" "$FIXTURE_REPO/config/workflows"
 cp -a "$REAL_REPO_ROOT/bin/"*.sh "$FIXTURE_REPO/bin/"
+cp -a "$REAL_REPO_ROOT/config/antigravity/agents/bb/agent.md" "$FIXTURE_REPO/config/antigravity/agents/bb/agent.md"
+cp -a "$REAL_REPO_ROOT/config/workflows/"*.js "$FIXTURE_REPO/config/workflows/"
 chmod 0755 "$FIXTURE_REPO/bin" "$FIXTURE_REPO/bin/"*.sh
 echo '{"name":"bb-plugin-code-mode","version":"0.1.0"}' > "$FIXTURE_REPO/plugins/bb-plugin-code-mode/package.json"
 
@@ -312,5 +314,178 @@ pass_count=$(( pass_count + 1 ))
 status_out="$("$FIXTURE_REPO/bin/bb-patch-status.sh" --json --no-refresh)"
 schema_ver="$("$NODE_BIN" -p 'JSON.parse(process.argv[1]).schemaVersion' "$status_out")"
 assert_eq "$schema_ver" "1" "bb-patch-status.sh --json outputs valid schemaVersion=1"
+
+echo "=== Test 10: Profile Snapshot Export, Privacy Filter, Diff & Apply ==="
+PROFILE_DB="$TMP_ROOT/profile-bb.db"
+sqlite3 "$PROFILE_DB" <<'SQL'
+CREATE TABLE plugin_settings (plugin_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(plugin_id, key));
+CREATE TABLE plugin_kv (plugin_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(plugin_id, key));
+CREATE TABLE user_plugin_choices (plugin_id TEXT PRIMARY KEY NOT NULL, removed_at INTEGER, enabled INTEGER, updated_at INTEGER NOT NULL);
+CREATE TABLE app_settings_values (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+INSERT INTO plugin_settings VALUES ('provider-codex', 'memoryEnabled', 'false', 1);
+INSERT INTO plugin_settings VALUES ('custom-instructions', 'instructions', '"TOP SECRET INSTRUCTIONS"', 1);
+INSERT INTO plugin_settings VALUES ('share', 'publicBaseUrl', '"https://private.example.invalid"', 1);
+INSERT INTO plugin_kv VALUES ('auto-reviewer', 'config:v1', '{"enabled":true,"judgeModel":"fast-model","customRulesPrompt":"PRIVATE RULE"}', 1);
+INSERT INTO plugin_kv VALUES ('burn', 'usage-secret', '"SUPER-SECRET-TOKEN"', 1);
+INSERT INTO plugin_kv VALUES ('connect', 'credential', '"CONNECT-CREDENTIAL"', 1);
+INSERT INTO plugin_kv VALUES ('spaces', 'switcherStyle', '"menu"', 1);
+INSERT INTO user_plugin_choices VALUES ('keep-awake', NULL, 0, 1);
+INSERT INTO app_settings_values VALUES ('defaultProviderId', '"acp-antigravity"', 1);
+INSERT INTO app_settings_values VALUES ('serverId', '"srv_private_123"', 1);
+SQL
+
+MOCK_PLUGINS_JSON="$TMP_ROOT/mock-plugins.json"
+cat > "$MOCK_PLUGINS_JSON" <<EOF
+{
+  "plugins": [
+    { "id": "code-mode", "source": "path:$FIXTURE_REPO/plugins/bb-plugin-code-mode", "enabled": true, "provenance": "local" },
+    { "id": "private-tool", "source": "path:/tmp/outside-repo/private-tool", "enabled": true, "provenance": "local" },
+    { "id": "burn", "source": "git:https://github.com/example/burn.git@semver:^0.1.0", "enabled": true, "provenance": "catalog" },
+    { "id": "disabled-ext", "source": "git:https://github.com/example/disabled.git@semver:^0.1.0", "enabled": false, "provenance": "catalog" }
+  ]
+}
+EOF
+MOCK_ACP_JSON="$TMP_ROOT/mock-acp.json"
+echo '{"agents":["kimi-code"]}' > "$MOCK_ACP_JSON"
+MOCK_AUTO_JSON="$TMP_ROOT/mock-automations.json"
+cat > "$MOCK_AUTO_JSON" <<EOF
+{
+  "projects": [
+    { "id": "proj_personal", "name": "Personal" },
+    { "id": "proj_bb_secret", "name": "bb" },
+    { "id": "proj_work", "name": "work-internal" }
+  ],
+  "automations": [
+    {
+      "id": "auto_1",
+      "projectId": "proj_personal",
+      "projectName": "Personal",
+      "name": "Daily memory extraction",
+      "enabled": true,
+      "trigger": { "triggerType": "schedule", "cron": "0 23 * * *", "timezone": "Europe/Moscow" },
+      "execution": { "mode": "agent", "prompt": "Search PR/MR/issue/Kaiten ID in threads", "providerId": "acp-antigravity", "model": "fast", "permissionMode": "full" }
+    },
+    {
+      "id": "auto_2",
+      "projectId": "proj_bb_secret",
+      "projectName": "bb",
+      "name": "Ночное обновление BB, плагинов, ACP и патчей",
+      "enabled": true,
+      "trigger": { "triggerType": "schedule", "cron": "15 4 * * *", "timezone": "Europe/Moscow" },
+      "execution": { "mode": "agent", "prompt": "Check proj_bb_secret at $FIXTURE_REPO and $FIXTURE_SOURCE and $FIXTURE_STATE", "providerId": "acp-antigravity", "model": "fast", "permissionMode": "full" }
+    },
+    {
+      "id": "auto_3",
+      "projectId": "proj_work",
+      "projectName": "work-internal",
+      "name": "Private work sync",
+      "enabled": true,
+      "trigger": { "triggerType": "schedule", "cron": "0 9 * * *", "timezone": "Europe/Moscow" },
+      "execution": { "mode": "agent", "prompt": "Sync private corp data" }
+    }
+  ]
+}
+EOF
+
+PUBLIC_PROFILE="$TMP_ROOT/public-profile.json"
+LOCAL_PROFILE="$TMP_ROOT/local-profile.json"
+
+BB_DB_PATH="$PROFILE_DB" \
+BB_PROFILE_MOCK_PLUGINS_JSON="$MOCK_PLUGINS_JSON" \
+BB_PROFILE_MOCK_ACP_JSON="$MOCK_ACP_JSON" \
+BB_PROFILE_MOCK_AUTOMATIONS_JSON="$MOCK_AUTO_JSON" \
+"$FIXTURE_REPO/bin/bb-profile-sync.sh" export --output "$PUBLIC_PROFILE" >/dev/null
+
+BB_DB_PATH="$PROFILE_DB" \
+BB_PROFILE_MOCK_PLUGINS_JSON="$MOCK_PLUGINS_JSON" \
+BB_PROFILE_MOCK_ACP_JSON="$MOCK_ACP_JSON" \
+BB_PROFILE_MOCK_AUTOMATIONS_JSON="$MOCK_AUTO_JSON" \
+"$FIXTURE_REPO/bin/bb-profile-sync.sh" export --local --output "$LOCAL_PROFILE" >/dev/null
+
+pub_check="$("$NODE_BIN" -e '
+const fs = require("fs");
+const raw = fs.readFileSync(process.argv[1], "utf8");
+const p = JSON.parse(raw);
+const nightly = (p.automations || []).find((a) => a.name.includes("Ночное обновление"));
+const memAuto = (p.automations || []).find((a) => a.name === "Daily memory extraction");
+const ok =
+  !raw.includes("TOP SECRET") &&
+  !raw.includes("SUPER-SECRET") &&
+  !raw.includes("CONNECT-CREDENTIAL") &&
+  !raw.includes("srv_private_123") &&
+  !raw.includes("private.example.invalid") &&
+  !raw.includes("PRIVATE RULE") &&
+  !raw.includes("outside-repo") &&
+  !raw.includes("proj_bb_secret") &&
+  !raw.includes("Europe/Moscow") &&
+  !raw.includes("Private work sync") &&
+  !raw.includes("Kaiten ID") &&
+  p.plugins.local.length === 1 &&
+  p.plugins.local[0].path === "plugins/bb-plugin-code-mode" &&
+  p.plugins.external.length === 1 &&
+  p.automations.length === 2 &&
+  Boolean(nightly) &&
+  nightly.trigger.timezone === "{{TIMEZONE}}" &&
+  nightly.execution.prompt.includes("{{PROJECT_ID}}") &&
+  nightly.execution.prompt.includes("{{REPO_ROOT}}") &&
+  nightly.execution.prompt.includes("{{BB_SOURCE_REPO}}") &&
+  nightly.execution.prompt.includes("{{STATE_ROOT}}") &&
+  Boolean(memAuto) &&
+  memAuto.execution.prompt.includes("PR/MR/issue/ticket ID") &&
+  p.pluginKv["auto-reviewer"]["config:v1"].customRulesPrompt === "" &&
+  p.appSettings.defaultProviderId === "acp-antigravity";
+console.log(ok ? "ok" : "fail");
+' "$PUBLIC_PROFILE")"
+assert_eq "$pub_check" "ok" "Public profile export strips secrets, private settings, out-of-repo plugins, and templatizes automations"
+
+loc_mode="$(stat -f '%Lp' "$LOCAL_PROFILE")"
+assert_eq "$loc_mode" "600" "Local profile snapshot is written with chmod 0600"
+
+loc_check="$("$NODE_BIN" -e '
+const fs = require("fs");
+const raw = fs.readFileSync(process.argv[1], "utf8");
+const p = JSON.parse(raw);
+const ok =
+  !raw.includes("SUPER-SECRET") &&
+  !raw.includes("CONNECT-CREDENTIAL") &&
+  !raw.includes("srv_private_123") &&
+  p.pluginSettings["custom-instructions"].instructions === "TOP SECRET INSTRUCTIONS" &&
+  p.pluginSettings.share.publicBaseUrl === "https://private.example.invalid" &&
+  p.plugins.localExternal.length === 1 &&
+  p.automations.length === 3;
+console.log(ok ? "ok" : "fail");
+' "$LOCAL_PROFILE")"
+assert_eq "$loc_check" "ok" "Local profile preserves personal settings and all automations while excluding credentials and serverId"
+
+# Apply exported public profile into a fresh DB and verify zero diff
+FRESH_DB="$TMP_ROOT/fresh-bb.db"
+sqlite3 "$FRESH_DB" <<'SQL'
+CREATE TABLE plugin_settings (plugin_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(plugin_id, key));
+CREATE TABLE plugin_kv (plugin_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(plugin_id, key));
+CREATE TABLE user_plugin_choices (plugin_id TEXT PRIMARY KEY NOT NULL, removed_at INTEGER, enabled INTEGER, updated_at INTEGER NOT NULL);
+CREATE TABLE app_settings_values (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+INSERT INTO user_plugin_choices VALUES ('keep-awake', NULL, 0, 1);
+SQL
+
+BB_DB_PATH="$FRESH_DB" \
+BB_BIN="/usr/bin/false" \
+BB_PROFILE_HOME="$TMP_ROOT/mock-home" \
+BB_PROFILE_MOCK_PLUGINS_JSON="$MOCK_PLUGINS_JSON" \
+BB_PROFILE_MOCK_ACP_JSON="$MOCK_ACP_JSON" \
+BB_PROFILE_MOCK_AUTOMATIONS_JSON="$MOCK_AUTO_JSON" \
+"$FIXTURE_REPO/bin/bb-profile-sync.sh" apply --profile "$PUBLIC_PROFILE" --skip-plugins --skip-acp --skip-automations >/dev/null
+
+set +e
+BB_DB_PATH="$FRESH_DB" \
+BB_PROFILE_HOME="$TMP_ROOT/mock-home" \
+BB_PROFILE_MOCK_PLUGINS_JSON="$MOCK_PLUGINS_JSON" \
+BB_PROFILE_MOCK_ACP_JSON="$MOCK_ACP_JSON" \
+BB_PROFILE_MOCK_AUTOMATIONS_JSON="$MOCK_AUTO_JSON" \
+"$FIXTURE_REPO/bin/bb-profile-sync.sh" diff --profile "$PUBLIC_PROFILE" --exit-code >/dev/null
+diff_rc=$?
+set -e
+assert_eq "$diff_rc" "0" "Profile apply writes whitelisted settings and providerConfigs cleanly and diff returns 0"
+assert_eq "$(test -f "$TMP_ROOT/mock-home/.gemini/config/agents/bb/agent.md" && echo yes || echo no)" "yes" "Profile apply installs Antigravity bb agent.md"
+assert_eq "$(test -f "$TMP_ROOT/mock-home/.bb/workflows/parallel-recon.js" && test -f "$TMP_ROOT/mock-home/.bb/workflows/verify-diff.js" && test -f "$TMP_ROOT/mock-home/.bb/workflows/red-team-panel.js" && echo yes || echo no)" "yes" "Profile apply installs all 3 read-only workflow templates"
 
 printf '\nAll %d assertions passed (%d failed).\n' "$pass_count" "$fail_count"

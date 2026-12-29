@@ -478,7 +478,7 @@ describe("bb-plugin-auto-reviewer server", () => {
     );
     expect(first.action).toBe("allow_once");
     expect(spawnCount).toBe(1);
-    expect(waitTimeouts[0]).toBe(40_000);
+    expect(waitTimeouts[0]).toBe(60_000);
     expect(seenPrompts[0]).toContain("THREAD SESSION:");
     expect(seenPrompts[0]).toContain("Thread-scoped SSH bypass for 192.0.2.10");
 

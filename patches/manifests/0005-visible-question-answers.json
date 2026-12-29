@@ -1,8 +1,8 @@
 {
   "id": "visible-question-answers",
   "patchFile": "0005-visible-question-answers.patch",
-  "patchSha256": "5a1946e613b3680202c580495378373707fdd62fdee747dc9e70e55c48717b1f",
-  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "patchSha256": "62ca406ebae8c36f2ce4338112a5cd503bb031d2fd9d55aa09271a978dd2c09c",
+  "originBaseCommit": "bdbcd145556e7cabee9e521b044bb5a3c570616c",
   "ownedPaths": [
     "apps/app/src/components/thread/timeline/QuestionAnswerCard.test.tsx",
     "apps/app/src/components/thread/timeline/QuestionAnswerCard.tsx",

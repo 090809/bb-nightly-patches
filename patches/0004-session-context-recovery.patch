@@ -1,8 +1,8 @@
 diff --git a/apps/host-daemon/src/app.ts b/apps/host-daemon/src/app.ts
-index a0e10205276d8f55636edfdf94f093e0c3ed8226..909ab1f932d5324f00f097cfa7c1929af00259ab 100644
+index 7b31adf0fd46690ece369e51a0d53e12603b5f59..1e223f180c2387844c8395d32f770290bfdad147 100644
 --- a/apps/host-daemon/src/app.ts
 +++ b/apps/host-daemon/src/app.ts
-@@ -901,6 +901,11 @@ export async function createHostDaemonApp(
+@@ -903,6 +903,11 @@ export async function createHostDaemonApp(
          source: "fetchProjectAttachment",
          request: () => serverClient.fetchProjectAttachment(args),
        }),
@@ -261,10 +261,10 @@ index 0000000000000000000000000000000000000000..e73651d56ef16607d7b1ad0e9ca92843
 +  });
 +});
 diff --git a/apps/host-daemon/src/command-handlers/thread.ts b/apps/host-daemon/src/command-handlers/thread.ts
-index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64a299757d 100644
+index 1e45447feeccc21e5d7034e6382a18af0441755d..17b178a8f262835af640703659621672547cce69 100644
 --- a/apps/host-daemon/src/command-handlers/thread.ts
 +++ b/apps/host-daemon/src/command-handlers/thread.ts
-@@ -196,6 +196,40 @@ async function resolveThreadStartRuntime(
+@@ -199,6 +199,40 @@ async function resolveThreadStartRuntime(
    return { bridgeLaunch, entry };
  }
  
@@ -305,7 +305,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
  async function resumeThreadRuntimeIfMissing(
    args: ResumeThreadRuntimeIfMissingArgs,
  ): Promise<void> {
-@@ -220,7 +254,7 @@ async function resumeThreadRuntimeIfMissing(
+@@ -223,7 +257,7 @@ async function resumeThreadRuntimeIfMissing(
        entry,
        threadId: command.threadId,
      });
@@ -314,7 +314,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
      ...workspaceRoots,
      bridgeLaunch,
      skillRoots: entry.skillRoots,
-@@ -237,6 +271,16 @@ async function resumeThreadRuntimeIfMissing(
+@@ -240,6 +274,16 @@ async function resumeThreadRuntimeIfMissing(
      mcpServers: resumeContext.mcpServers,
      instructionMode: resumeContext.instructionMode,
    });
@@ -331,7 +331,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
  }
  
  export async function startThread(
-@@ -380,6 +424,7 @@ async function runSubmittedTurn(
+@@ -383,6 +427,7 @@ async function runSubmittedTurn(
      additionalWorkspaceWriteRoots: readonly string[];
      additionalDirectories: readonly string[];
    },
@@ -339,7 +339,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
  ): Promise<void> {
    const result = await entry.runtime.runTurn({
      ...workspaceRoots,
-@@ -389,6 +434,7 @@ async function runSubmittedTurn(
+@@ -392,6 +437,7 @@ async function runSubmittedTurn(
      options: command.options,
      contributedEnv: command.resumeContext.contributedEnv,
      instructions: command.resumeContext.instructions,
@@ -347,7 +347,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
    });
    if (result.status === "unconfirmed") {
      throw new CommandDispatchError(
-@@ -406,6 +452,7 @@ async function steerSubmittedTurn(
+@@ -410,6 +456,7 @@ async function steerSubmittedTurn(
      additionalWorkspaceWriteRoots: readonly string[];
      additionalDirectories: readonly string[];
    },
@@ -355,7 +355,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
  ): Promise<void> {
    let targetTurnId = expectedTurnId;
    let activeTurnId: string | null = null;
-@@ -436,7 +483,7 @@ async function steerSubmittedTurn(
+@@ -441,7 +488,7 @@ async function steerSubmittedTurn(
      }
      const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
      if (liveTurnId === null) {
@@ -364,7 +364,7 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
      }
      if (liveTurnId === targetTurnId) {
        break;
-@@ -506,6 +553,7 @@ async function deliverSubmittedTurn(
+@@ -511,6 +558,7 @@ async function deliverSubmittedTurn(
    command: TurnSubmitCommand,
    entry: RuntimeEntry,
    options: CommandDispatchOptions,
@@ -372,22 +372,23 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
  ): Promise<void> {
    const workspaceRoots =
      await options.runtimeManager.resolveThreadWorkspaceRoots({
-@@ -516,9 +564,44 @@ async function deliverSubmittedTurn(
+@@ -521,7 +569,7 @@ async function deliverSubmittedTurn(
      });
    const resolvedTurnId = await resolveSubmittedTurnTarget(command, entry);
    if (command.target.mode === "start" || resolvedTurnId === null) {
 -    return runSubmittedTurn(command, entry, workspaceRoots);
 +    return runSubmittedTurn(command, entry, workspaceRoots, recoveryContext);
-+  }
-+  return steerSubmittedTurn(
-+    command,
-+    entry,
-+    resolvedTurnId,
-+    workspaceRoots,
+   }
+   return steerSubmittedTurn(
+     command,
+@@ -529,9 +577,39 @@ async function deliverSubmittedTurn(
+     resolvedTurnId,
+     command.target.interrupt,
+     workspaceRoots,
 +    recoveryContext,
-+  );
-+}
-+
+   );
+ }
+ 
 +async function resolveThreadRecoveryContext(args: {
 +  command: TurnSubmitCommand;
 +  entry: RuntimeEntry;
@@ -414,12 +415,13 @@ index 49f2037a1b1210d8ad29ce538e38668579d0d854..d9a2c63623b200de53a4e9527d226e64
 +      "Failed to fetch thread recovery context after session loss; continuing without history",
 +    );
 +    return undefined;
-   }
--  return steerSubmittedTurn(command, entry, resolvedTurnId, workspaceRoots);
- }
- 
++  }
++}
++
  export async function submitTurn(
-@@ -543,7 +626,13 @@ export async function submitTurn(
+   command: TurnSubmitCommand,
+   entry: RuntimeEntry,
+@@ -554,7 +632,13 @@ export async function submitTurn(
        entry,
        options,
      });
@@ -1671,7 +1673,7 @@ index 0000000000000000000000000000000000000000..9d8cc0e0e21d680e97095f353c6a3f5d
 +  });
 +});
 diff --git a/packages/agent-runtime/src/bridge-protocol-adapter.ts b/packages/agent-runtime/src/bridge-protocol-adapter.ts
-index 498e1bac0c9b265b48177dba1cfc087e099ae6d9..ea40a2b5cc48862af2ec9045cb8ce7fcf39132fe 100644
+index 70adad9fc535f2b1e8f570b7c805e8cfbfe7491d..1a80cdd019a356ff6e19bd869eff92f1f4452816 100644
 --- a/packages/agent-runtime/src/bridge-protocol-adapter.ts
 +++ b/packages/agent-runtime/src/bridge-protocol-adapter.ts
 @@ -383,6 +383,9 @@ export function createBridgeProtocolAdapter(
@@ -1685,7 +1687,7 @@ index 498e1bac0c9b265b48177dba1cfc087e099ae6d9..ea40a2b5cc48862af2ec9045cb8ce7fc
            };
          case "turn/steer":
 diff --git a/packages/agent-runtime/src/provider-adapter.ts b/packages/agent-runtime/src/provider-adapter.ts
-index 1f4779325305905a20781e13972e0968de29f0fb..d2be7a40fc054b52c396812d6de614a5799808f1 100644
+index 566f1786f1c5ac9d5d60bb486e948c5c7e9ecaa5..cb7adef898ba5f38346c7df609b44f56c7690d9f 100644
 --- a/packages/agent-runtime/src/provider-adapter.ts
 +++ b/packages/agent-runtime/src/provider-adapter.ts
 @@ -105,6 +105,7 @@ export type AdapterCommand =
@@ -1697,10 +1699,10 @@ index 1f4779325305905a20781e13972e0968de29f0fb..d2be7a40fc054b52c396812d6de614a5
    | {
        type: "turn/steer";
 diff --git a/packages/agent-runtime/src/runtime.ts b/packages/agent-runtime/src/runtime.ts
-index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b5a7aa183 100644
+index 530c4ddc21f424496590f4450a32e26fe8999b0e..1e8ea8fdad3aeef8d8c480a713755b01a288620c 100644
 --- a/packages/agent-runtime/src/runtime.ts
 +++ b/packages/agent-runtime/src/runtime.ts
-@@ -2105,6 +2105,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+@@ -2148,6 +2148,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
            }
  
            let resolved: string;
@@ -1708,7 +1710,7 @@ index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b
            try {
              const result = await sendCommand({
                proc,
-@@ -2124,6 +2125,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+@@ -2167,6 +2168,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
              );
              updateSessionRestoreCapability(threadId, result.sessionRestorable);
              resolved = result.providerThreadId;
@@ -1716,7 +1718,7 @@ index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b
              emitResolvedProviderEnvironment({
                droppedContributions: resolvedEnvironment.droppedContributions,
                entries: resolvedEnvironment.entries,
-@@ -2140,7 +2142,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+@@ -2183,7 +2185,9 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
              throw resumeError;
            }
            markHostedProviderSessionIdle(threadId);
@@ -1727,7 +1729,7 @@ index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b
          },
        });
      },
-@@ -2154,6 +2158,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+@@ -2197,6 +2201,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
        options: execOpts,
        contributedEnv,
        instructions,
@@ -1735,7 +1737,7 @@ index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b
      }) {
        return runThreadOperation({
          threadId,
-@@ -2207,6 +2212,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
+@@ -2252,6 +2257,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
                execOpts,
                instructions,
              }),
@@ -1744,10 +1746,10 @@ index a33c9f7fa93384ccd8f51cfc7206fa183b17e330..309e19de6c9b5908d1282b76457db16b
            const cmd = requireProviderRequestPlan({
              commandType: adapterCommand.type,
 diff --git a/packages/agent-runtime/src/types.ts b/packages/agent-runtime/src/types.ts
-index 2ed99123993cd1c0378e1adc1f2610d5172155da..0b20ca17cfd215727acde144303c5955cfd68bde 100644
+index d38b92e0ff3aa6ab3111b0a828619720fefd5827..daad72533b3abdcb5e7169e6e7a0a14ef9f6d43d 100644
 --- a/packages/agent-runtime/src/types.ts
 +++ b/packages/agent-runtime/src/types.ts
-@@ -205,6 +205,7 @@ export interface ResumeThreadArgs {
+@@ -213,6 +213,7 @@ export interface ResumeThreadArgs {
  
  export interface ResumeThreadResult {
    providerThreadId: string;
@@ -1755,7 +1757,7 @@ index 2ed99123993cd1c0378e1adc1f2610d5172155da..0b20ca17cfd215727acde144303c5955
  }
  
  export interface RunTurnArgs {
-@@ -216,6 +217,7 @@ export interface RunTurnArgs {
+@@ -224,6 +225,7 @@ export interface RunTurnArgs {
    options: AgentRuntimeExecutionOptions;
    contributedEnv?: readonly AgentRuntimeContributedEnvEntry[];
    instructions?: string;
@@ -1809,7 +1811,7 @@ index 79e09f1966b1246a5623ee173ccfacc29e9d45c6..57e06777a7ee9190fde1b35afbb8b1a4
  
  function parseProtocolHeader(protocolHeader: string | undefined): string[] {
 diff --git a/packages/provider-bridge-protocol/src/requests.ts b/packages/provider-bridge-protocol/src/requests.ts
-index d80545133f66885d45ace183cd40ddf47b4e07f4..fd8465859648d852a7e37ef3bf3ba0d9f68e879d 100644
+index b6cc6d612947176f802323fd86b28e1f85bf1ec4..e944207f62dafc6e1a1ab8e4dc5a7adbc1c84a1f 100644
 --- a/packages/provider-bridge-protocol/src/requests.ts
 +++ b/packages/provider-bridge-protocol/src/requests.ts
 @@ -137,7 +137,12 @@ const turnInputFields = {
@@ -1826,7 +1828,7 @@ index d80545133f66885d45ace183cd40ddf47b4e07f4..fd8465859648d852a7e37ef3bf3ba0d9
  
  export const turnSteerParamsSchema = z
    .object({
-@@ -173,5 +178,6 @@ export const threadIdentityResultSchema = z
+@@ -174,5 +179,6 @@ export const threadIdentityResultSchema = z
    .object({
      providerThreadId: z.string().min(1),
      sessionRestorable: z.boolean().optional(),

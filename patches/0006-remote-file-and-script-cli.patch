@@ -846,7 +846,7 @@ index 0000000000000000000000000000000000000000..0ac4a4e85490a65be246afc8b62086bd
 +  });
 +});
 diff --git a/apps/cli/src/__tests__/failing-server-guard.test.ts b/apps/cli/src/__tests__/failing-server-guard.test.ts
-index 70857bdba4dd7b207431d04532aef88ba6758291..291bfebc155d38fccea1701feb576293c3424a56 100644
+index 684f230eb45a5360f870124efd7ae2cf0fdf2368..a1b0b34159afd0a95eb88da937f4b09864775613 100644
 --- a/apps/cli/src/__tests__/failing-server-guard.test.ts
 +++ b/apps/cli/src/__tests__/failing-server-guard.test.ts
 @@ -100,6 +100,15 @@ const ARGUMENTS_BY_COMMAND: Record<string, readonly string[]> = {
@@ -1911,10 +1911,10 @@ index a5892cee2ffe4ec9693865d4bc5fca4bbabcd664..51e4012c2d7b78653fda40e716c157e9
          title: opts.title,
        });
 diff --git a/packages/templates/src/templates/bb-guide-customization.md b/packages/templates/src/templates/bb-guide-customization.md
-index ae8955c23774139db9dd5c30dadc4ab6ab5defa9..45ac272144356a32464193cf6a5fe7a738cc9c49 100644
+index 602c063611c78d6e3ca23d2a1fc173efbbeda139..f4daf2c1cf17d71df1b5a340d180038ae10d4767 100644
 --- a/packages/templates/src/templates/bb-guide-customization.md
 +++ b/packages/templates/src/templates/bb-guide-customization.md
-@@ -452,20 +452,29 @@ Sidebar width and open state are per window and stay local to the browser.
+@@ -465,20 +465,29 @@ Sidebar width and open state are per window and stay local to the browser.
  
  Host files and voice transcription
  
@@ -1956,7 +1956,7 @@ index ae8955c23774139db9dd5c30dadc4ab6ab5defa9..45ac272144356a32464193cf6a5fe7a7
  `bb file remove` needs `--yes` without a terminal. `bb file remove --recursive`
  and `sdk.files.remove({ recursive: true, ... })` first stop processes whose
 diff --git a/packages/templates/src/templates/bb-guide-terminals.md b/packages/templates/src/templates/bb-guide-terminals.md
-index 76bdffd26f49a162ac30571eb1fce958a1c4f058..0f5e131e33421fe9c641c73e7828f2e5a4d59428 100644
+index 9f3ea672e126273ef5f18de561bd676002da5480..1c751f03426aa27b36f6642be3542163ae7b3409 100644
 --- a/packages/templates/src/templates/bb-guide-terminals.md
 +++ b/packages/templates/src/templates/bb-guide-terminals.md
 @@ -110,7 +110,10 @@ run` to run a command on another machine or in another environment and get its
@@ -1996,25 +1996,25 @@ index ff95adbcdc95c25412a351d962e23a4df7bea39b..f94464fce9775a9b3ddc76366dd7b78f
 +  "- For files or multi-line scripts on another machine, use `bb file read|write|edit|list --machine <id-or-name>` and `bb terminal run --machine <id-or-name> --script - --interpreter <python|node|powershell|pwsh|cmd|bash|sh>`; never tunnel files or scripts through inline base64/zlib terminal commands.",
  ].join("\n");
 diff --git a/plugins/bb-guide/skills/bb-cli/SKILL.md b/plugins/bb-guide/skills/bb-cli/SKILL.md
-index a1afab36580e8fb6466126bf51b5f23da1bd7a66..2ad7390e33efc58ce588e5646a4b954017b62ff5 100644
+index ee0f6337efa917e92f1e3c0addac32304fd784ed..5a4422194b211a24399611d26daf175aa663ba32 100644
 --- a/plugins/bb-guide/skills/bb-cli/SKILL.md
 +++ b/plugins/bb-guide/skills/bb-cli/SKILL.md
 @@ -33,8 +33,9 @@ bb status --json
- | Sign other browsers, phones, or CLIs in; list or revoke signed-in devices | `bb guide machines`            |
- | Projects, sources, attachments, project files                             | `bb guide projects`            |
- | Providers, models, service tiers, custom models                           | `bb guide providers`           |
--| Run a command on another machine; dev servers and long-running commands   | `bb guide terminals`           |
--| Settings, keyboard shortcuts, sidebar preferences, themes, files, voice   | `bb guide customization`       |
-+| Run a command or script on another machine; dev servers and terminals     | `bb guide terminals`           |
-+| Read, write, edit, or list files on another machine (`bb file`)           | `bb guide customization`       |
-+| Settings, keyboard shortcuts, sidebar preferences, themes, voice          | `bb guide customization`       |
- | `AGENTS.md` and skills                                                    | `bb guide agent-configuration` |
- | Plugins and marketplaces                                                  | `bb guide plugins`             |
- | Scheduled work                                                            | the `automations` skill        |
+ | Sign other browsers, phones, or CLIs in; list or revoke signed-in devices | `bb guide machines`                            |
+ | Projects, sources, attachments, project files                             | `bb guide projects`                            |
+ | Providers, models, service tiers, custom models                           | `bb guide providers`                           |
+-| Run a command on another machine; dev servers and long-running commands   | `bb guide terminals`                           |
+-| Settings, keyboard shortcuts, sidebar preferences, themes, files, voice   | `bb guide customization`                       |
++| Run a command or script on another machine; dev servers and terminals     | `bb guide terminals`                           |
++| Read, write, edit, or list files on another machine (`bb file`)           | `bb guide customization`                       |
++| Settings, keyboard shortcuts, sidebar preferences, themes, voice          | `bb guide customization`                       |
+ | `AGENTS.md` and skills                                                    | `bb guide agent-configuration`                 |
+ | Plugins and marketplaces                                                  | `bb guide plugins`                             |
+ | Scheduled work                                                            | the `automations` skill                        |
 @@ -52,6 +53,10 @@ A plugin's commands and settings are documented in that plugin's own skill.
    default host is uncertain, and query provider models on the machine that will
    run the thread.
- - Keep file paths on the machine that owns the selected workspace.
+ - Keep file paths on the machine that owns the selected environment.
 +- For files on another machine, use `bb file read|write|edit|list --machine <name>`
 +  (supports `--from`, `--output`, and `--stdin`). For multi-line or Windows
 +  scripts, use `bb terminal run --machine <name> --script - --interpreter <...>`
@@ -2023,7 +2023,7 @@ index a1afab36580e8fb6466126bf51b5f23da1bd7a66..2ad7390e33efc58ce588e5646a4b9540
    prints the error envelope on stdout and the message on stderr, so `2>&1`
    corrupts the JSON.
 diff --git a/plugins/bb-guide/skills/bb-cli/references/command-index.md b/plugins/bb-guide/skills/bb-cli/references/command-index.md
-index 350d25c69926704b32bf7e48249bad19ab935e58..999655d964558031fea37569ea0a582c412bb8fc 100644
+index 066e6b14a1e3a4998b43a4f18856c474a112f5cf..ed14555eb773f4fe30795b5dc9e291fdfde99d4a 100644
 --- a/plugins/bb-guide/skills/bb-cli/references/command-index.md
 +++ b/plugins/bb-guide/skills/bb-cli/references/command-index.md
 @@ -272,6 +272,7 @@ It lists primary and selected-only models. Use `--selected-model <model-id>` to

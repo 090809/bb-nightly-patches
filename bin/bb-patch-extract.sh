@@ -146,7 +146,7 @@ cleanup_extract() {
 }
 trap cleanup_extract EXIT
 
-cp "$BB_SOURCE_REPO/.git/index" "$TMP_INDEX"
+cp -p "$BB_SOURCE_REPO/.git/index" "$TMP_INDEX"
 
 "$NODE_BIN" -e '
   const fs = require("fs");
@@ -156,6 +156,14 @@ cp "$BB_SOURCE_REPO/.git/index" "$TMP_INDEX"
 
   const [repoRoot, bbSourceRepo, tmpIndex, baseCommit] = process.argv.slice(1);
   const idxEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_INDEX_FILE: tmpIndex };
+  try {
+    execFileSync("git", ["-C", bbSourceRepo, "update-index", "--really-refresh", "-q"], {
+      env: idxEnv,
+      stdio: "ignore",
+    });
+  } catch {
+    // Non-zero exit is expected when tracked files have working-tree modifications.
+  }
 
   const statusOut = execFileSync("git", ["-C", bbSourceRepo, "status", "--porcelain=v1", "-uall"], {
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0" },

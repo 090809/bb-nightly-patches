@@ -1,8 +1,8 @@
 {
   "id": "code-mode-core",
   "patchFile": "0001-code-mode-core.patch",
-  "patchSha256": "33921cc01c4b8e0c2860ee5b4df56fe0f6f0269cc02cbcb3c3ffe8747eac5724",
-  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "patchSha256": "614f04ec7c987664e3eff9fb33235253a10024c5aef839541a9465f211d92b62",
+  "originBaseCommit": "bdbcd145556e7cabee9e521b044bb5a3c570616c",
   "ownedPaths": [
     "apps/server/src/internal/tool-calls.ts",
     "apps/server/src/services/plugins/dynamic-tool-dispatch.ts",

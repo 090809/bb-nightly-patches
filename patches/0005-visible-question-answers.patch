@@ -660,7 +660,7 @@ index 124c1b003d7a57b69d03a13e680f9b2e68d81d0c..2eb6eeba9bf20ef169e2ad2df923611c
 +  });
  });
 diff --git a/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx b/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx
-index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af422fc048 100644
+index 1399cbbcc555279f48dd57d438a809e839d38eef..ef1b046b7d8e6d33fcc42bbd2efc8a2c8dcad9af 100644
 --- a/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx
 +++ b/apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx
 @@ -50,9 +50,11 @@ import { cn } from "@bb/shared-ui/lib/utils";
@@ -683,7 +683,7 @@ index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af
  import { TimelineDetailScroll } from "./TimelineDetailScroll.js";
  import { Button } from "@bb/shared-ui/button";
  import { Icon, type IconName } from "@bb/shared-ui/icon";
-@@ -1513,6 +1516,9 @@ export function pastRowDimClassName({
+@@ -1517,6 +1520,9 @@ export function pastRowDimClassName({
        if (isWarningRow(row)) return undefined;
        return row.status === "completed" ? PAST_ROW_DIM_CLASS_NAME : undefined;
      case "work":
@@ -693,7 +693,7 @@ index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af
        return row.status === "completed" || row.status === "error"
          ? PAST_ROW_DIM_CLASS_NAME
          : undefined;
-@@ -1645,6 +1651,23 @@ function SentThreadMessageRow({
+@@ -1649,6 +1655,23 @@ function SentThreadMessageRow({
    );
  }
  
@@ -717,7 +717,7 @@ index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af
  function TimelineRowView({
    activeLatestBundleId,
    compactActivityIntents,
-@@ -1724,6 +1747,12 @@ function TimelineRowView({
+@@ -1728,6 +1751,12 @@ function TimelineRowView({
      );
    }
  
@@ -730,7 +730,7 @@ index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af
    if (!isRowExpandable(row) && pluginRendererSlot === null) {
      const staticLeadingIcon = leadingIconForRow(row);
      const staticLeadingIconStyle = leadingIconStyleForRow(row);
-@@ -2154,6 +2183,9 @@ function estimateTimelineWindowedRowHeight(
+@@ -2158,6 +2187,9 @@ function estimateTimelineWindowedRowHeight(
    row: ThreadTimelineViewRow,
    spacing: TimelineRowsListSpacing,
  ): number {
@@ -741,7 +741,7 @@ index 4609a15009163a1dd41b8cde775677ee9795d41d..39e1cd78f99e88347cc843bb0d4163af
      return spacing === "top-level" ? 20 : spacing === "bundle" ? 24 : 28;
    }
 diff --git a/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx b/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx
-index 731fef2326547e28c9a1f7f4e201929d35329c6a..442b8db251f47d696202a1f7e4fbf1b1dc84c65c 100644
+index 7cccc4c291b7e795d5ef6193f9c222e59a4709ba..4c147ca625332b6b34694e775c62abb89b37eb55 100644
 --- a/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx
 +++ b/apps/app/src/components/thread/timeline/TimelineRowDetails.tsx
 @@ -13,7 +13,10 @@ import { LazyTerminalOutputBlock } from "./LazyTerminalOutputBlock.js";
@@ -756,7 +756,7 @@ index 731fef2326547e28c9a1f7f4e201929d35329c6a..442b8db251f47d696202a1f7e4fbf1b1
  import { WorkflowWorkRowBody } from "./WorkflowWorkRowBody.js";
  import {
    PlanStepsWorkRowBody,
-@@ -266,6 +269,13 @@ export function WorkRowBody({
+@@ -298,6 +301,13 @@ export function WorkRowBody({
      case "question":
        return <QuestionWorkRowBody row={row} />;
      case "form":
@@ -1105,10 +1105,10 @@ index 54fe292e8b6bec847d0520ab2df9beda0488bfad..fd8583c4ff96e637babf01fe8e5725a4
        items.push({
          kind: "ungrouped-message",
 diff --git a/packages/thread-view/src/index.ts b/packages/thread-view/src/index.ts
-index d3109b86bb6540532b0cf2c2aaa918534159e23c..d3748ccd96a2f3ba0b63dd9a36269af1f74d08a8 100644
+index ae39d0677a282348ebb730b9d805e9c9a70ce5e6..2469c454c2d0c96cfd000593adf94c55fb43a98b 100644
 --- a/packages/thread-view/src/index.ts
 +++ b/packages/thread-view/src/index.ts
-@@ -68,6 +68,7 @@ export {
+@@ -79,6 +79,7 @@ export {
  export type {
    BuildTimelineViewRowsOptions,
    ThreadTimelineViewRow,
@@ -1156,7 +1156,7 @@ index b5646831abbcc8fbd65b804c079fac29aac2f65f..1502f8ac4705f6da72d5bfcdfc98a556
  }
  
 diff --git a/packages/thread-view/src/timeline-view.ts b/packages/thread-view/src/timeline-view.ts
-index b80db46cb1ca5f18efab39aec7eaf2083bd99224..218c26b3ac206e0b3f757d86a332b3f180fbfd38 100644
+index f7c20734a9eb3010a262f8463c6f258ddf630713..8e57ac7b18aac5ed9f173c27cffb8d650cd0af98 100644
 --- a/packages/thread-view/src/timeline-view.ts
 +++ b/packages/thread-view/src/timeline-view.ts
 @@ -45,6 +45,10 @@ export type TimelineQuestionViewWorkRow = Extract<
@@ -1314,7 +1314,7 @@ index d0a1465de65046e7d993727f1fab9479daf6dadc..08d8d76e9d219c2c6167be818fec2209
 +  });
  });
 diff --git a/packages/thread-view/test/timeline-view.test.ts b/packages/thread-view/test/timeline-view.test.ts
-index ff860360be89ebe5b39e70b6bcb3f9fe459c0cc8..691f63901d67444d66efd36e528802f4d623f3d8 100644
+index 06e6eed37333f95d87d93b31c4b3d374e2530287..fa6cc24708a608a5061c87df14948e536cae6092 100644
 --- a/packages/thread-view/test/timeline-view.test.ts
 +++ b/packages/thread-view/test/timeline-view.test.ts
 @@ -5,6 +5,7 @@ import type {
@@ -1325,7 +1325,7 @@ index ff860360be89ebe5b39e70b6bcb3f9fe459c0cc8..691f63901d67444d66efd36e528802f4
    TimelineRowBase,
    TimelineRowStatus,
    TimelineToolWorkRow,
-@@ -846,6 +847,45 @@ describe("reasoning within activity groups", () => {
+@@ -861,6 +862,45 @@ describe("reasoning within activity groups", () => {
      ]);
      expect(rows[1]?.id).toBe("warning");
    });

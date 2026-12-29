@@ -1,8 +1,8 @@
 {
   "id": "session-context-recovery",
   "patchFile": "0004-session-context-recovery.patch",
-  "patchSha256": "17ee14ff9b3ffdcdb3db3bdeff9b86104742064ba43b5ef9c5081b09c371f46f",
-  "originBaseCommit": "54a959fe183daecb4c3c6726efdf62c78bcbb31a",
+  "patchSha256": "28739aa365168c5262a7059b36f56dd79daab31a6b7dcba8efda5189497e819b",
+  "originBaseCommit": "bdbcd145556e7cabee9e521b044bb5a3c570616c",
   "ownedPaths": [
     "apps/host-daemon/src/app.ts",
     "apps/host-daemon/src/command-dispatch-support.ts",

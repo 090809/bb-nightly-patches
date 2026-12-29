@@ -2034,478 +2034,11 @@ index 0000000000000000000000000000000000000000..54b2ff536dd4a7ececeda583648bc16b
 +    },
 +  };
 +}
-diff --git a/packages/provider-bridge-acp/src/bridge/antigravity-usage.test.ts b/packages/provider-bridge-acp/src/bridge/antigravity-usage.test.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..73f8a3dbf74c432cc4730c3030f34867e5d0c19e
---- /dev/null
-+++ b/packages/provider-bridge-acp/src/bridge/antigravity-usage.test.ts
-@@ -0,0 +1,241 @@
-+import { devNull } from "node:os";
-+import { beforeEach, describe, expect, it, vi } from "vitest";
-+
-+const host = vi.hoisted(() => ({
-+  execHostFile: vi.fn(),
-+}));
-+
-+vi.mock("@bb/process-utils", async (importOriginal) => ({
-+  ...(await importOriginal<typeof import("@bb/process-utils")>()),
-+  execHostFile: host.execHostFile,
-+}));
-+
-+import { getAntigravityProviderUsage } from "./antigravity-usage.js";
-+
-+function mockCommand(stdout: string, stderr = "") {
-+  host.execHostFile.mockResolvedValue({ stdout, stderr });
-+}
-+
-+function usageEnvelope(groups: unknown[], buckets?: unknown[]): string {
-+  return JSON.stringify({
-+    status: "SUCCESS",
-+    num_turns: 0,
-+    command: {
-+      name: "usage",
-+      data: { groups, ...(buckets === undefined ? {} : { buckets }) },
-+    },
-+  });
-+}
-+
-+beforeEach(() => {
-+  host.execHostFile.mockReset();
-+});
-+
-+describe("getAntigravityProviderUsage", () => {
-+  it("returns every group and bucket with explicit window kinds and reset times", async () => {
-+    mockCommand(
-+      usageEnvelope(
-+        [
-+          {
-+            name: "Gemini Models",
-+            buckets: [
-+              {
-+                id: "gemini-5h",
-+                window: "5h",
-+                remaining_fraction: 1,
-+                reset_time: "2026-11-16T20:00:00Z",
-+              },
-+              {
-+                id: "gemini-weekly",
-+                window: "weekly",
-+                remaining_fraction: 0.25,
-+                reset_time: "2026-11-20T00:00:00.000Z",
-+              },
-+            ],
-+          },
-+          {
-+            name: "Gemini 4 Argon",
-+            buckets: [
-+              {
-+                name: "Weekly Limit",
-+                id: "argon-weekly",
-+                window: "weekly",
-+                remaining_fraction: 0,
-+                reset_time: "2026-11-21T00:00:00Z",
-+              },
-+            ],
-+          },
-+          {
-+            name: "Claude and GPT models",
-+            buckets: [
-+              {
-+                id: "3p-5h",
-+                window: "5h",
-+                remaining_fraction: 0.5,
-+              },
-+            ],
-+          },
-+        ],
-+        [
-+          {
-+            id: "account-custom",
-+            window: "monthly",
-+            remaining_fraction: 0.75,
-+            reset_time: "2026-12-01T00:00:00Z",
-+          },
-+        ],
-+      ),
-+    );
-+
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: {
-+        status: "ok",
-+        accountEmail: null,
-+        planLabel: null,
-+        windows: [
-+          {
-+            label: "account-custom",
-+            usedPercent: 25,
-+            resetsAt: "2026-12-01T00:00:00.000Z",
-+            kind: "custom",
-+            model: null,
-+          },
-+          {
-+            label: "Gemini Models gemini-5h",
-+            usedPercent: 0,
-+            resetsAt: "2026-11-16T20:00:00.000Z",
-+            kind: "five-hour",
-+            model: "Gemini Models",
-+          },
-+          {
-+            label: "Gemini Models gemini-weekly",
-+            usedPercent: 75,
-+            resetsAt: "2026-11-20T00:00:00.000Z",
-+            kind: "weekly",
-+            model: "Gemini Models",
-+          },
-+          {
-+            label: "Gemini 4 Argon Weekly Limit",
-+            usedPercent: 100,
-+            resetsAt: "2026-11-21T00:00:00.000Z",
-+            kind: "weekly",
-+            model: "Gemini 4 Argon",
-+          },
-+          {
-+            label: "Claude and GPT models 3p-5h",
-+            usedPercent: 50,
-+            resetsAt: null,
-+            kind: "five-hour",
-+            model: "Claude and GPT models",
-+          },
-+        ],
-+      },
-+    });
-+
-+    const [command, args, options] = host.execHostFile.mock.calls[0] ?? [];
-+    expect(command).toBe("agy");
-+    expect(args).toEqual([
-+      "--disable-slash-commands=false",
-+      "--print",
-+      "/usage",
-+      "--output-format",
-+      "json",
-+      "--log-file",
-+      devNull,
-+    ]);
-+    expect(options?.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
-+  });
-+
-+  it("distinguishes missing and expired authentication", async () => {
-+    host.execHostFile.mockRejectedValueOnce(
-+      Object.assign(new Error("signed out"), {
-+        stdout: "",
-+        stderr: "Error: authentication required. Run 'agy' to log in.",
-+      }),
-+    );
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: { status: "unauthenticated" },
-+    });
-+
-+    host.execHostFile.mockRejectedValueOnce(
-+      Object.assign(new Error("expired"), {
-+        stdout: "",
-+        stderr: "stored credentials are expired or revoked",
-+      }),
-+    );
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: { status: "expired" },
-+    });
-+  });
-+
-+  it("maps an HTTP 401 reply to expired authentication", async () => {
-+    mockCommand(
-+      JSON.stringify({ status: "ERROR", error: "HTTP 401 Unauthorized" }),
-+    );
-+
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: { status: "expired" },
-+    });
-+  });
-+
-+  it("rejects malformed buckets instead of reporting them as zero usage", async () => {
-+    mockCommand(
-+      usageEnvelope([
-+        {
-+          name: "Gemini Models",
-+          buckets: [
-+            { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.5 },
-+            { id: "gemini-5h", window: "5h" },
-+          ],
-+        },
-+      ]),
-+    );
-+
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: {
-+        status: "error",
-+        message: "Antigravity usage response was malformed.",
-+        planLabel: null,
-+        accountEmail: null,
-+      },
-+    });
-+  });
-+
-+  it("keeps HTTP failures distinct from malformed responses", async () => {
-+    mockCommand(
-+      JSON.stringify({
-+        status: "ERROR",
-+        error: "authentication service unavailable: HTTP 503",
-+      }),
-+    );
-+
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: {
-+        status: "error",
-+        message: "Antigravity usage request failed (HTTP 503).",
-+        planLabel: null,
-+        accountEmail: null,
-+      },
-+    });
-+  });
-+
-+  it("rejects invalid JSON from the CLI", async () => {
-+    mockCommand("{not-json");
-+
-+    await expect(getAntigravityProviderUsage()).resolves.toEqual({
-+      supported: true,
-+      usage: {
-+        status: "error",
-+        message: "Antigravity usage response was malformed.",
-+        planLabel: null,
-+        accountEmail: null,
-+      },
-+    });
-+  });
-+});
-diff --git a/packages/provider-bridge-acp/src/bridge/antigravity-usage.ts b/packages/provider-bridge-acp/src/bridge/antigravity-usage.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..580469fde7f25a158703878b25f2f22fda332db7
---- /dev/null
-+++ b/packages/provider-bridge-acp/src/bridge/antigravity-usage.ts
-@@ -0,0 +1,214 @@
-+import { execHostFile } from "@bb/process-utils";
-+import type {
-+  ProviderUsageResult,
-+  ProviderUsageWindow,
-+} from "@bb/provider-bridge-protocol";
-+import { devNull } from "node:os";
-+import { z } from "zod";
-+
-+const USAGE_COMMAND_TIMEOUT_MS = 20_000;
-+
-+const quotaBucketSchema = z
-+  .object({
-+    id: z.string().min(1).nullish(),
-+    name: z.string().min(1).nullish(),
-+    window: z.string().min(1).nullish(),
-+    remaining_fraction: z.number().finite().min(0).max(1),
-+    reset_time: z.string().min(1).nullish(),
-+    disabled: z.boolean().nullish(),
-+  })
-+  .passthrough();
-+
-+const quotaSummarySchema = z
-+  .object({
-+    buckets: z.array(quotaBucketSchema).nullish(),
-+    groups: z
-+      .array(
-+        z
-+          .object({
-+            name: z.string().min(1).nullish(),
-+            buckets: z.array(quotaBucketSchema).nullish(),
-+          })
-+          .passthrough(),
-+      )
-+      .nullish(),
-+  })
-+  .passthrough();
-+
-+const usageEnvelopeSchema = z
-+  .object({
-+    status: z.literal("SUCCESS"),
-+    command: z
-+      .object({
-+        name: z.literal("usage"),
-+        data: quotaSummarySchema,
-+      })
-+      .passthrough(),
-+  })
-+  .passthrough();
-+
-+type QuotaBucket = z.infer<typeof quotaBucketSchema>;
-+type QuotaSummary = z.infer<typeof quotaSummarySchema>;
-+
-+function usageError(message: string): ProviderUsageResult {
-+  return {
-+    supported: true,
-+    usage: {
-+      status: "error",
-+      message,
-+      planLabel: null,
-+      accountEmail: null,
-+    },
-+  };
-+}
-+
-+function isRecord(value: unknown): value is Record<string, unknown> {
-+  return typeof value === "object" && value !== null && !Array.isArray(value);
-+}
-+
-+function errorOutput(error: unknown): string {
-+  if (!isRecord(error)) return "";
-+  return [error.stdout, error.stderr]
-+    .filter((value): value is string => typeof value === "string")
-+    .join("\n");
-+}
-+
-+function classifyFailure(output: string): ProviderUsageResult {
-+  if (
-+    /\bstored credentials are expired or revoked\b/iu.test(output) ||
-+    /\bHTTP\s+401\b/iu.test(output)
-+  ) {
-+    return { supported: true, usage: { status: "expired" } };
-+  }
-+  if (
-+    /\bauthentication required\.\s*Run '[^']+' to log in\b/iu.test(output) ||
-+    /\bYou are not logged into Antigravity\b/iu.test(output)
-+  ) {
-+    return { supported: true, usage: { status: "unauthenticated" } };
-+  }
-+  const httpStatus = /\bHTTP\s+(\d{3})\b/iu.exec(output)?.[1];
-+  if (httpStatus !== undefined) {
-+    return usageError(`Antigravity usage request failed (HTTP ${httpStatus}).`);
-+  }
-+  return usageError("Antigravity usage command failed.");
-+}
-+
-+function parseEnvelope(stdout: string): unknown {
-+  const lines = stdout.split(/\r?\n/u).reverse();
-+  for (const line of lines) {
-+    const trimmed = line.trim();
-+    if (!trimmed.startsWith("{")) continue;
-+    try {
-+      return JSON.parse(trimmed) as unknown;
-+    } catch {
-+      return null;
-+    }
-+  }
-+  return null;
-+}
-+
-+function windowKind(window: string | null | undefined) {
-+  switch (window?.trim().toLowerCase()) {
-+    case "5h":
-+    case "five-hour":
-+      return "five-hour";
-+    case "daily":
-+      return "daily";
-+    case "weekly":
-+      return "weekly";
-+    default:
-+      return "custom";
-+  }
-+}
-+
-+function quotaWindow(
-+  bucket: QuotaBucket,
-+  model: string | null,
-+): ProviderUsageWindow | null {
-+  let resetsAt: string | null = null;
-+  if (bucket.reset_time != null) {
-+    const reset = new Date(bucket.reset_time);
-+    if (Number.isNaN(reset.getTime())) return null;
-+    resetsAt = reset.toISOString();
-+  }
-+  const detail = bucket.name ?? bucket.id ?? bucket.window?.trim() ?? "quota";
-+  return {
-+    label: model === null ? detail : `${model} ${detail}`,
-+    usedPercent: (1 - bucket.remaining_fraction) * 100,
-+    resetsAt,
-+    kind: windowKind(bucket.window),
-+    model,
-+  };
-+}
-+
-+function normalizeSummary(summary: QuotaSummary): ProviderUsageResult {
-+  const windows: ProviderUsageWindow[] = [];
-+  const addBucket = (bucket: QuotaBucket, model: string | null) => {
-+    const window = quotaWindow(bucket, model);
-+    if (window === null) return false;
-+    windows.push(window);
-+    return true;
-+  };
-+  for (const bucket of summary.buckets ?? []) {
-+    if (!addBucket(bucket, null)) {
-+      return usageError("Antigravity usage response was malformed.");
-+    }
-+  }
-+  for (const group of summary.groups ?? []) {
-+    const model = group.name ?? null;
-+    for (const bucket of group.buckets ?? []) {
-+      if (!addBucket(bucket, model)) {
-+        return usageError("Antigravity usage response was malformed.");
-+      }
-+    }
-+  }
-+  return {
-+    supported: true,
-+    usage: {
-+      status: "ok",
-+      accountEmail: null,
-+      planLabel: null,
-+      windows,
-+    },
-+  };
-+}
-+
-+export async function getAntigravityProviderUsage(
-+  command = "agy",
-+): Promise<ProviderUsageResult> {
-+  let stdout: string;
-+  let stderr: string;
-+  try {
-+    const output = await execHostFile(
-+      command,
-+      [
-+        "--disable-slash-commands=false",
-+        "--print",
-+        "/usage",
-+        "--output-format",
-+        "json",
-+        "--log-file",
-+        devNull,
-+      ],
-+      {
-+        timeout: USAGE_COMMAND_TIMEOUT_MS,
-+        maxBuffer: 1024 * 1024,
-+        env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
-+      },
-+    );
-+    stdout = output.stdout;
-+    stderr = output.stderr;
-+  } catch (error) {
-+    return classifyFailure(errorOutput(error));
-+  }
-+  const raw = parseEnvelope(stdout);
-+  const parsed = usageEnvelopeSchema.safeParse(raw);
-+  if (parsed.success) return normalizeSummary(parsed.data.command.data);
-+  if (isRecord(raw) && typeof raw.status === "string") {
-+    const output = [raw.error, raw.response, stderr]
-+      .filter((value): value is string => typeof value === "string")
-+      .join("\n");
-+    if (output.length > 0) return classifyFailure(output);
-+  }
-+  return usageError("Antigravity usage response was malformed.");
-+}
 diff --git a/packages/provider-bridge-acp/src/bridge/bridge.test.ts b/packages/provider-bridge-acp/src/bridge/bridge.test.ts
-index 21b27a251725e17758b669edfeac707b2c636650..bbd63dd41d67de3e3e1b7f3f0d9f7a204603584f 100644
+index 2d91ded1105ce0ed3ebe9d74cda6f47c13c816a0..c0546b9d57af34e57e8879b6fa0a940e1bf6167a 100644
 --- a/packages/provider-bridge-acp/src/bridge/bridge.test.ts
 +++ b/packages/provider-bridge-acp/src/bridge/bridge.test.ts
-@@ -1736,11 +1736,11 @@ describe("acp bridge", () => {
+@@ -1744,11 +1744,11 @@ describe("acp bridge", () => {
        await listModels();
        expect(launchCount()).toBe(1);
  
@@ -2519,7 +2052,7 @@ index 21b27a251725e17758b669edfeac707b2c636650..bbd63dd41d67de3e3e1b7f3f0d9f7a20
        const refreshed = await listModels();
        expect(launchCount()).toBe(2);
        expect(refreshed).toMatchObject({
-@@ -5587,13 +5587,17 @@ describe("acp bridge", () => {
+@@ -6182,13 +6182,17 @@ describe("acp bridge", () => {
    });
  
    it("falls back to a fresh session with a warning when load is unsupported", async () => {
@@ -2538,7 +2071,7 @@ index 21b27a251725e17758b669edfeac707b2c636650..bbd63dd41d67de3e3e1b7f3f0d9f7a20
          },
        }),
        providerThreadId: "fake-sess-stale",
-@@ -5609,8 +5613,33 @@ describe("acp bridge", () => {
+@@ -6204,8 +6208,33 @@ describe("acp bridge", () => {
        throw new Error("thread/resume did not return a providerThreadId");
      }
      expect(result.providerThreadId).not.toBe("fake-sess-stale");
@@ -2574,10 +2107,10 @@ index 21b27a251725e17758b669edfeac707b2c636650..bbd63dd41d67de3e3e1b7f3f0d9f7a20
  
    it.skipIf(process.platform === "win32")(
 diff --git a/packages/provider-bridge-acp/src/bridge/bridge.ts b/packages/provider-bridge-acp/src/bridge/bridge.ts
-index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd986b854c 100644
+index 14fe2eb8696447b3242bf7c4d20a74873eef73f5..cc756a9bf4fa7160b3f360e60a28e1ea54d13b6b 100644
 --- a/packages/provider-bridge-acp/src/bridge/bridge.ts
 +++ b/packages/provider-bridge-acp/src/bridge/bridge.ts
-@@ -119,6 +119,17 @@ import {
+@@ -124,6 +124,17 @@ import {
    getAcpProviderInstallationStatus,
    getAcpProviderUsage,
  } from "./provider-maintenance.js";
@@ -2595,15 +2128,15 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
  import {
    type AcpConfigOption,
    acpConfigStateResultSchema,
-@@ -212,6 +223,7 @@ interface AcpPendingTurnInput {
-   requestId: AcpBridgeRequestId | null;
+@@ -225,6 +236,7 @@ interface AcpPendingTurnInput {
    options: BridgeExecutionOptions;
    source: "turn" | "steer";
+   interrupt: boolean;
 +  recoveryContext?: string;
  }
  
  interface AcpNativeConfigState {
-@@ -238,6 +250,7 @@ interface AcpThreadSession {
+@@ -251,6 +263,7 @@ interface AcpThreadSession {
    capabilities: AcpAgentCapabilities | undefined;
    supportsImageInput: boolean;
    supportsLoadSession: boolean;
@@ -2611,16 +2144,16 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    policy: AcpSessionPolicy;
    pendingInstructions: string | undefined;
    activePromptKind: "turn" | "compaction" | "agent" | null;
-@@ -256,6 +269,8 @@ interface AcpThreadSession {
-   loadingSessionId: string | undefined;
+@@ -274,6 +287,8 @@ interface AcpThreadSession {
    pendingLoadUsageUpdate: AcpUsageUpdate | undefined;
    grokContextWindowSize: number | undefined;
+   promptUsageTotal: ThreadEventTokenUsageBreakdown | null;
 +  antigravityTokenUsage: AntigravityTokenUsageTracker | undefined;
 +  antigravityBackgroundWatcher: AntigravityBackgroundWatcher | undefined;
    stopping: boolean;
    turnSettled: Promise<void> | undefined;
    pendingPermissions: Set<PendingAcpPermission>;
-@@ -439,6 +454,29 @@ function emitGrokContextWindow(session: AcpThreadSession, used: number): void {
+@@ -485,6 +500,29 @@ function emitPromptTokenUsage(
    ]);
  }
  
@@ -2650,7 +2183,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
  function emitForSession(
    session: AcpThreadSession,
    method: string,
-@@ -895,7 +933,7 @@ interface AcpDynamicToolBridge {
+@@ -952,7 +990,7 @@ interface AcpDynamicToolBridge {
  
  let cachedModelCatalog: { key: string; catalog: AgentModelCatalog } | null =
    null;
@@ -2659,7 +2192,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
  let cachedSessionDiscoveredModels: {
    key: string;
    models: AvailableModel[];
-@@ -1073,6 +1111,12 @@ async function endDiscoveryConnection(args: {
+@@ -1130,6 +1168,12 @@ async function endDiscoveryConnection(args: {
    if (session === null || agentDeletes) {
      return;
    }
@@ -2672,29 +2205,42 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    const cliArgs = discoverySessionCliDeleteArgs({
      dialectId: args.dialectId,
      agentArgs: agent.args,
-@@ -1966,6 +2010,7 @@ function textWithBbSkillCommandsSpelledOut(
+@@ -2036,19 +2080,25 @@ function textWithBbSkillCommandsSpelledOut(
  function buildPromptContentBlocks(
    session: AcpThreadSession,
    input: PromptInput[],
 +  recoveryContext?: string,
  ): AcpContentBlock[] {
-   const blocks: AcpContentBlock[] = [];
- 
-@@ -1978,6 +2023,13 @@ function buildPromptContentBlocks(
-     });
-   }
- 
++  const blocks: AcpContentBlock[] = [];
+   const instructions = session.pendingInstructions;
+-  if (!instructions) {
+-    return buildInputContentBlocks(session, input);
+-  }
+-  session.pendingInstructions = undefined;
+-  return [
+-    {
++  if (instructions) {
++    session.pendingInstructions = undefined;
++    blocks.push({
+       type: "text",
+       text: `${SYSTEM_INSTRUCTIONS_OPEN_TAG}\n${instructions}\n</system_instructions>`,
+-    },
+-    ...buildInputContentBlocks(session, input),
+-  ];
++    });
++  }
 +  if (recoveryContext) {
 +    blocks.push({
 +      type: "text",
 +      text: recoveryContext,
 +    });
 +  }
-+
-   for (const item of input) {
-     switch (item.type) {
-       case "text":
-@@ -2712,6 +2764,7 @@ async function startAgentSession(
++  blocks.push(...buildInputContentBlocks(session, input));
++  return blocks;
+ }
+ 
+ function buildInputContentBlocks(
+@@ -2792,6 +2842,7 @@ async function startAgentSession(
      capabilities: undefined,
      supportsImageInput: false,
      supportsLoadSession: false,
@@ -2702,16 +2248,16 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
      policy: {
        permissionMode: params.permissionMode,
        workspaceWriteRoots: params.workspaceWriteRoots,
-@@ -2733,6 +2786,8 @@ async function startAgentSession(
-     loadingSessionId: undefined,
+@@ -2818,6 +2869,8 @@ async function startAgentSession(
      pendingLoadUsageUpdate: undefined,
      grokContextWindowSize: undefined,
+     promptUsageTotal: null,
 +    antigravityTokenUsage: undefined,
 +    antigravityBackgroundWatcher: undefined,
      stopping: false,
      turnSettled: undefined,
      pendingPermissions: new Set(),
-@@ -2913,9 +2968,10 @@ async function startAgentSession(
+@@ -3001,9 +3054,10 @@ async function startAgentSession(
          nativeReasoning: params.nativeReasoning,
        });
        if (request.kind === "resume") {
@@ -2723,7 +2269,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
          });
        }
      } else {
-@@ -2975,6 +3031,112 @@ async function startAgentSession(
+@@ -3063,6 +3117,112 @@ async function startAgentSession(
      }
      session.providerThreadId = sessionId;
      bbThreadIdByProviderThreadId.set(sessionId, bbThreadId);
@@ -2836,7 +2382,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
      sendNotification(BRIDGE_NOTIFICATION_METHODS.threadIdentity, {
        threadId: bbThreadId,
        providerThreadId: sessionId,
-@@ -3010,6 +3172,7 @@ async function startAgentSession(
+@@ -3098,6 +3258,7 @@ async function startAgentSession(
      return session;
    } catch (error) {
      session.stopping = true;
@@ -2844,7 +2390,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
      session.deferStartEmit = undefined;
      await connection.kill();
      removeSession(session);
-@@ -3029,6 +3192,7 @@ async function stopSession(
+@@ -3117,6 +3278,7 @@ async function stopSession(
      return;
    }
    session.stopping = true;
@@ -2852,7 +2398,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    dropQueuedTurnInputs(
      session,
      "ACP session stopped before the steer was sent",
-@@ -3074,9 +3238,11 @@ function setActivePromptKind(
+@@ -3162,9 +3324,11 @@ function setActivePromptKind(
    session: AcpThreadSession,
    kind: AcpThreadSession["activePromptKind"],
  ): void {
@@ -2864,7 +2410,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
      if (!session.promptWorkOpen) {
        session.promptWorkOpen = true;
        session.model.promptSubmitted();
-@@ -3092,6 +3258,9 @@ function setActivePromptKind(
+@@ -3180,6 +3344,9 @@ function setActivePromptKind(
      }
      session.model.agentWorkSettled("end_turn");
      session.model.closeUnfinishedToolCalls("cancelled");
@@ -2874,7 +2420,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    }
  }
  
-@@ -3338,6 +3507,13 @@ function emitSessionUpdate(
+@@ -3426,6 +3593,13 @@ function emitSessionUpdate(
      threadId: session.bbThreadId,
      update,
    });
@@ -2888,7 +2434,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
  }
  
  async function releaseSession(session: AcpThreadSession): Promise<void> {
-@@ -3346,6 +3522,7 @@ async function releaseSession(session: AcpThreadSession): Promise<void> {
+@@ -3434,6 +3608,7 @@ async function releaseSession(session: AcpThreadSession): Promise<void> {
    }
    session.stopping = true;
    clearAgentTurnQuietTimer(session);
@@ -2896,7 +2442,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    dropQueuedTurnInputs(
      session,
      "ACP session released before the steer was sent",
-@@ -3529,7 +3706,11 @@ function runTurn(
+@@ -3716,7 +3891,11 @@ function runTurn(
          setActivePromptKind(session, "turn");
          session.turnSettled = previousSession.turnSettled;
          session.awaitingFirstPrompt = false;
@@ -2909,7 +2455,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
          let inputAccepted = false;
          let busyRetries = 0;
          session.turnStartedAtMs ??= Date.now();
-@@ -3554,6 +3735,7 @@ function runTurn(
+@@ -3744,6 +3923,7 @@ function runTurn(
              if (grokUsage !== undefined) {
                emitGrokContextWindow(session, grokUsage.used);
              }
@@ -2917,12 +2463,13 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
              break;
            } catch (error) {
              if (
-@@ -3884,11 +4066,12 @@ function startCompaction(
+@@ -4078,12 +4258,13 @@ function startCompaction(
    acceptTurnInput(session, pending);
  
    session.turnSettled = promptResult
 -    .then((result) => {
 +    .then(async (result) => {
+       emitPromptTokenUsage(session, result);
        const grokUsage = grokContextUsageFromPromptResult(result);
        if (grokUsage !== undefined) {
          emitGrokContextWindow(session, grokUsage.used);
@@ -2931,7 +2478,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
        finish(
          result.stopReason === "end_turn"
            ? (session.compactionUpdateOutcome ??
-@@ -4119,6 +4302,19 @@ function applyLiveSessionUpdate(
+@@ -4314,6 +4495,19 @@ function applyLiveSessionUpdate(
      }
      trackAgentCompaction(session, parsedCompaction.data);
    }
@@ -2951,7 +2498,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    emitSessionUpdate(session, update, rawUpdate);
  }
  
-@@ -4340,6 +4536,7 @@ function maintenanceTarget(
+@@ -4535,6 +4729,7 @@ function maintenanceTarget(
  ): {
    maintenance: AcpMaintenanceDialect | undefined;
    command: string | null;
@@ -2959,7 +2506,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
    dialectId: string;
    env: NodeJS.ProcessEnv;
  } {
-@@ -4351,6 +4548,7 @@ function maintenanceTarget(
+@@ -4546,6 +4741,7 @@ function maintenanceTarget(
    return {
      maintenance: dialect.maintenance,
      command: launchSpec?.command ?? null,
@@ -2967,7 +2514,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
      dialectId: dialect.id,
      env: buildProviderCliEnv({ ...launchSpec?.env, ...envVars }),
    };
-@@ -4412,12 +4610,13 @@ async function handleRequest(
+@@ -4607,12 +4803,13 @@ async function handleRequest(
      case "provider/usage":
        sendResult(
          request.id,
@@ -2984,7 +2531,7 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
        );
        return;
  
-@@ -4510,6 +4709,7 @@ async function handleRequest(
+@@ -4705,6 +4902,7 @@ async function handleRequest(
        sendResult(request.id, {
          providerThreadId: session.providerThreadId,
          sessionRestorable: session.supportsLoadSession,
@@ -2992,10 +2539,10 @@ index 6a4b8de0144937abbd7a83500dfe7a60c349ec04..e676c1ebf01816df3cb17743f4c4ccfd
        });
        return;
      }
-@@ -4556,6 +4756,9 @@ async function handleRequest(
-         requestId: request.id,
+@@ -4753,6 +4951,9 @@ async function handleRequest(
          options: params.options,
          source: "turn",
+         interrupt: true,
 +        ...(params.recoveryContext !== undefined
 +          ? { recoveryContext: params.recoveryContext }
 +          : {}),
@@ -3538,19 +3085,21 @@ index 0000000000000000000000000000000000000000..2e5bf6667314ada29ea0783b70521f9f
 +  }
 +}
 diff --git a/packages/provider-bridge-acp/src/bridge/provider-maintenance.ts b/packages/provider-bridge-acp/src/bridge/provider-maintenance.ts
-index 568facfbb66bb4c543b277449b06b52bff15b3bc..a76e0c8c79f6a0a99a1a18e81e87154066447df5 100644
+index b9a8ebbae283fe5438444574b85b155949f41e5a..ad017721359e30b10e47136aae1388ed2285963e 100644
 --- a/packages/provider-bridge-acp/src/bridge/provider-maintenance.ts
 +++ b/packages/provider-bridge-acp/src/bridge/provider-maintenance.ts
-@@ -15,6 +15,8 @@ import {
+@@ -18,8 +18,9 @@ import {
    resolveExecutablePath,
  } from "@bb/provider-bridge-protocol/bridge-kit";
  import { z } from "zod";
-+import { getAntigravityProviderUsage } from "./antigravity-usage.js";
+-import { readOpenCodeGoUsage } from "./opencode-usage.js";
+ import { readAntigravityUsage } from "./antigravity-usage.js";
 +import { getKimiCodeProviderUsage } from "./kimi-code-usage.js";
- import { readOpenCodeGoUsage } from "./opencode-usage.js";
++import { readOpenCodeGoUsage } from "./opencode-usage.js";
  
  const GROK_CLI_TIMEOUT_MS = 15_000;
-@@ -221,16 +223,30 @@ function buildAcpProviderInstallationRun(
+ const GROK_ARGUMENT_ERROR_EXIT_CODE = 2;
+@@ -226,18 +227,30 @@ function buildAcpProviderInstallationRun(
  export async function getAcpProviderUsage(args: {
    maintenance: AcpMaintenanceDialect | undefined;
    command: string | null;
@@ -3563,13 +3112,15 @@ index 568facfbb66bb4c543b277449b06b52bff15b3bc..a76e0c8c79f6a0a99a1a18e81e871540
    const readUsage =
 -    args.dialectId === "opencode"
 -      ? () => readOpenCodeGoUsage(args.env)
--      : maintenance === undefined
--        ? undefined
--        : (context: AcpMaintenanceContext) => maintenance.readUsage(context);
+-      : args.dialectId === "antigravity"
+-        ? readAntigravityUsage
+-        : maintenance === undefined
+-          ? undefined
+-          : (context: AcpMaintenanceContext) => maintenance.readUsage(context);
 +    args.providerId === "acp-antigravity" ||
 +    args.providerId === "acp-antigravity-acp" ||
 +    args.dialectId === "antigravity"
-+      ? () => getAntigravityProviderUsage(args.command ?? "agy")
++      ? readAntigravityUsage
 +      : args.providerId === "acp-kimi-code"
 +        ? () =>
 +            getKimiCodeProviderUsage({
@@ -3779,7 +3330,7 @@ index 62a12655cf7b59a228f6f8ab4ad2643569bbe6ba..02bbe1632d2183a83fa54ba82b711afd
 +  });
 +});
 diff --git a/packages/provider-bridge-acp/src/dialect.ts b/packages/provider-bridge-acp/src/dialect.ts
-index f6ac22984fddc2d17fbc4d41674856d450c6bfdb..e36d1923db3291bdb5c83b7182b0644cc00d685e 100644
+index 4ec5ae908e4a2164a2c8b82a7ad1b1dfd0e71e30..709be1252343a53c3b7e342e5326790058bb615f 100644
 --- a/packages/provider-bridge-acp/src/dialect.ts
 +++ b/packages/provider-bridge-acp/src/dialect.ts
 @@ -1,8 +1,12 @@
@@ -3796,7 +3347,7 @@ index f6ac22984fddc2d17fbc4d41674856d450c6bfdb..e36d1923db3291bdb5c83b7182b0644c
    withTitle,
  } from "@bb/provider-bridge-protocol/bridge-kit";
  import { z } from "zod";
-@@ -703,9 +707,183 @@ const antigravitySystemPromptAppendSchema = z.object({
+@@ -785,9 +789,183 @@ const antigravitySystemPromptAppendSchema = z.object({
    }),
  });
  
@@ -3981,10 +3532,10 @@ index f6ac22984fddc2d17fbc4d41674856d450c6bfdb..e36d1923db3291bdb5c83b7182b0644c
      antigravitySystemPromptAppendSchema.safeParse(capabilities.meta).success
        ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
 diff --git a/plugins/provider-acp/README.md b/plugins/provider-acp/README.md
-index 7859ea6627ab49f5bcc11038803761cf7843e6f3..80e94f5b97e3a410008a89149abbe54cba4de7a4 100644
+index c6918d199fc210987fe2e7a7478ea0ff9629e019..a9269a33b08a368bcb554098ba05ca64dce08c96 100644
 --- a/plugins/provider-acp/README.md
 +++ b/plugins/provider-acp/README.md
-@@ -11,6 +11,10 @@ The same data is available through `bb settings usage --machine <id> --json`
+@@ -24,6 +24,10 @@ The same data is available through `bb settings usage --machine <id> --json`
  and `bb.sdk.system.usageLimits({ hostId, providerId: "acp-opencode" })`.
  Other OpenCode providers and pay-as-you-go spending are not included.
  
@@ -3996,27 +3547,57 @@ index 7859ea6627ab49f5bcc11038803761cf7843e6f3..80e94f5b97e3a410008a89149abbe54c
  published ACP kit, `@get-bb/plugin-sdk/provider-bridge/acp`, which its
  `bb.host` entry re-exports (`src/host.ts`). That is the whole
 diff --git a/plugins/provider-acp/skills/acp-provider/SKILL.md b/plugins/provider-acp/skills/acp-provider/SKILL.md
-index c93f2ee29f8099ede5ceb8f32221986c24aba3e5..a2d1fa79add1b642b56de882a1f0cc6e07c0cb06 100644
+index 9b48d598a1b471ef3be68801f483781c5420e1f6..7613de36c35a9a6599ffb1986f7111a0267f770b 100644
 --- a/plugins/provider-acp/skills/acp-provider/SKILL.md
 +++ b/plugins/provider-acp/skills/acp-provider/SKILL.md
-@@ -221,6 +221,10 @@ environment. A custom OpenCode wrapper must declare
- Missing credentials, rejected keys, and collection errors remain unavailable
- states rather than zero usage. Never print API keys when diagnosing setup.
- 
-+Google Antigravity subscription usage is available in Provider usage when `agy` is installed and signed in on the selected machine. The collector runs `agy --print /usage --output-format json` with the same cached login as the ACP session and reports every returned model group and reset time without reading OAuth credentials directly. Verify with `bb settings usage --machine <id-or-name> --json`; the SDK equivalent is `bb.sdk.system.usageLimits({ hostId, providerId: "acp-antigravity" })`.
+@@ -59,5 +59,5 @@ bb acp remove <agent-id>
+ | Reasoning levels missing or unknown, a model probe failing, Grok Build models and sign-in | [references/models.md](references/models.md)                                   |
+ | Approvals, bb tools missing in an agent (Antigravity), a folder's `.mcp.json` servers     | [references/permissions-and-tools.md](references/permissions-and-tools.md)     |
+ | A steered message cancels or waits, compaction rows                                       | [references/messages-and-compaction.md](references/messages-and-compaction.md) |
+-| OpenCode Go or Antigravity quota                                                          | [references/usage.md](references/usage.md)                                     |
++| OpenCode Go, Antigravity, or Kimi Code quota                                              | [references/usage.md](references/usage.md)                                     |
+ | Add an agent that isn't in the registry, or change its launch flags                       | [references/custom-agents.md](references/custom-agents.md)                     |
+diff --git a/plugins/provider-acp/skills/acp-provider/references/usage.md b/plugins/provider-acp/skills/acp-provider/references/usage.md
+index 402cc12dfeffd56c3c282f2c4ab561a75396a067..c215bd4bab0d8cdc0d01d9874acbc9a6a4c5d5c2 100644
+--- a/plugins/provider-acp/skills/acp-provider/references/usage.md
++++ b/plugins/provider-acp/skills/acp-provider/references/usage.md
+@@ -43,3 +43,12 @@ and doesn't guess a plan or account.
+ A custom entry, including one that replaces the detected agent, needs
+ `providerUsage: true`, and `dialect: "antigravity"` when its command isn't named
+ `agy`. Its command must accept `usage --json` as well as `acp`.
 +
-+Kimi Code subscription usage is available in Provider usage when Kimi Code is signed in on the selected machine. The collector starts a temporary loopback-only `kimi web` server, calls its official `/api/v1/oauth/usage` endpoint, and shuts the server down. Kimi Code owns OAuth credentials and token refresh. BB reports five-hour, weekly, and monthly windows when present without starting a model turn. Verify with `bb settings usage --machine <id-or-name> --json`; the SDK equivalent is `bb.sdk.system.usageLimits({ hostId, providerId: "acp-kimi-code" })`.
++## Kimi Code (`acp-kimi-code`)
 +
- ## Custom ACP agents
- 
- Register another ACP agent in the ACP providers plugin's `customAgents`
++Kimi Code subscription usage is available in Provider usage when Kimi Code is
++signed in on the selected machine. The collector starts a temporary
++loopback-only `kimi web` server, calls its official `/api/v1/oauth/usage`
++endpoint, and shuts the server down. Kimi Code owns OAuth credentials and token
++refresh. bb reports five-hour, weekly, and monthly windows when present without
++starting a model turn.
 diff --git a/plugins/provider-acp/src/agents.test.ts b/plugins/provider-acp/src/agents.test.ts
-index 80937af295737fb504eb6501e6b30032474641f7..1f6b4b384efbad6c1f6bda15c47d3a4b75232d5b 100644
+index d192688628c6be0edee3194f795c3c4a11126829..6aefca36c4ab8866395eec2d7d3bcc4105d4cfc0 100644
 --- a/plugins/provider-acp/src/agents.test.ts
 +++ b/plugins/provider-acp/src/agents.test.ts
-@@ -214,6 +214,33 @@ describe("custom agents that report usage", () => {
-     return agent;
-   };
+@@ -252,7 +252,15 @@ describe("custom agents that report usage", () => {
+       visibility: "installed",
+       bridgeOptions: {
+         acpDialect: "antigravity",
+-        acpLaunchSpec: { command: "agy", args: ["acp"] },
++        acpLaunchSpec: {
++          command: "agy",
++          args: [
++            "acp",
++            "--agent",
++            "bb",
++            "--include-default-customizations=false",
++          ],
++        },
+       },
+     });
+     const custom = customAcpAgentDefinition(
+@@ -275,6 +283,33 @@ describe("custom agents that report usage", () => {
+     });
+   });
  
 +  it.each([
 +    {
@@ -4048,7 +3629,7 @@ index 80937af295737fb504eb6501e6b30032474641f7..1f6b4b384efbad6c1f6bda15c47d3a4b
    it("reads an opencode agent's models and modes per workspace and any other agent's once per machine", () => {
      const scopeOf = (agent: AcpAgentDefinition) =>
        acpProviderDeclaration(agent).models?.scope;
-@@ -276,6 +303,25 @@ describe("acpProviderDeclaration", () => {
+@@ -337,6 +372,25 @@ describe("acpProviderDeclaration", () => {
        usage: true,
        installation: false,
      });
@@ -4058,7 +3639,7 @@ index 80937af295737fb504eb6501e6b30032474641f7..1f6b4b384efbad6c1f6bda15c47d3a4b
 +      installation: false,
 +    });
 +    expect(
-+      byId.get("acp-antigravity")?.experimental_bridgeOptions,
++      byId.get("acp-antigravity")?.bridgeOptions,
 +    ).toMatchObject({
 +      acpDialect: "antigravity",
 +      acpLaunchSpec: {
@@ -4075,13 +3656,13 @@ index 80937af295737fb504eb6501e6b30032474641f7..1f6b4b384efbad6c1f6bda15c47d3a4b
        byId.get("acp-opencode")?.capabilities.supportsManualCompaction,
      ).toBe(true);
 diff --git a/plugins/provider-acp/src/agents.ts b/plugins/provider-acp/src/agents.ts
-index 40aba8e5d21eb608a0ce9b648b5de7b3ff9cd4e5..5e3a5fc39263d64d217a963502349b901a407c45 100644
+index 914e0333d71b757058f0a5001d6386eed0b55380..6d566ee59d69d96cb15e80d62cecd5b24aea156e 100644
 --- a/plugins/provider-acp/src/agents.ts
 +++ b/plugins/provider-acp/src/agents.ts
-@@ -65,6 +65,11 @@ export function customAcpAgentDefinition(
- ): AcpAgentDefinition {
+@@ -70,6 +70,11 @@ export function customAcpAgentDefinition(
    const nativeSkillRoots =
      agent.nativeSkillRoots ?? shipped?.launch.nativeSkillRoots;
+   const dialect = agent.dialect ?? REGISTRY_AGENT_DIALECTS[agent.id];
 +  const providerUsage =
 +    agent.providerUsage ??
 +    (agent.id === "antigravity" ||
@@ -4090,27 +3671,20 @@ index 40aba8e5d21eb608a0ce9b648b5de7b3ff9cd4e5..5e3a5fc39263d64d217a963502349b90
    return {
      id: formatCustomAcpProviderId(agent.id),
      displayName: agent.displayName,
-@@ -87,7 +92,7 @@ export function customAcpAgentDefinition(
+@@ -92,7 +97,7 @@ export function customAcpAgentDefinition(
          ? {}
          : { permissionCli: agent.permissionCli }),
      },
 -    ...(agent.providerUsage ? { providerUsage: true } : {}),
 +    ...(providerUsage ? { providerUsage: true } : {}),
-     ...(agent.dialect === undefined ? {} : { dialect: agent.dialect }),
+     ...(dialect === undefined ? {} : { dialect }),
      ...(shipped?.nativeRootsResolver === undefined
        ? {}
 diff --git a/plugins/provider-acp/src/known-agents.ts b/plugins/provider-acp/src/known-agents.ts
-index 097766f89f644af6682044c30f2eabba39fc49cc..50e4e784cdca469e4f25b166b1e6c4b2a83fcb92 100644
+index 5439ad1445788b0c8a365b98cd0b24744728a05b..50e4e784cdca469e4f25b166b1e6c4b2a83fcb92 100644
 --- a/plugins/provider-acp/src/known-agents.ts
 +++ b/plugins/provider-acp/src/known-agents.ts
-@@ -160,13 +160,14 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
-     installUrl: "https://antigravity.google/docs/cli",
-     visibility: "installed",
-     dialect: "antigravity",
-+    providerUsage: true,
-     supportsManualCompaction: true,
-     fork: "tip",
-     reasoningLevels: ["low", "medium", "high", "xhigh"],
+@@ -167,7 +167,7 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
      launch: {
        displayName: "Antigravity",
        command: "agy",
@@ -4135,7 +3709,7 @@ index 27d0806f93a5dee9efb33f0907bfe5158d13e764..800b1514b081141001fea7d1e0e4e839
  location. Unknown identities are never merged by email. Structured plan and quota
  window metadata give both displays consistent labels.
 diff --git a/plugins/provider-usage/app.stories.tsx b/plugins/provider-usage/app.stories.tsx
-index f0364277b40e04c1ad129f842d4cb7a0175bd5bd..13277769d84c6e6bf9f3f624f3d17a91c05ebf26 100644
+index b5cee66b0068bae22744e8f1e8c64caef27bd6da..ce1bb639b3bcce08679808af859a1faff1365c7a 100644
 --- a/plugins/provider-usage/app.stories.tsx
 +++ b/plugins/provider-usage/app.stories.tsx
 @@ -87,6 +87,7 @@ function measured(
@@ -4170,10 +3744,25 @@ index f0364277b40e04c1ad129f842d4cb7a0175bd5bd..13277769d84c6e6bf9f3f624f3d17a91
      })),
    };
 diff --git a/plugins/provider-usage/app.test.tsx b/plugins/provider-usage/app.test.tsx
-index 414d06d4a240e1b4aab84137fb99109fa757c529..e6ae377578ca1b987f21634a41b64da334459b01 100644
+index 03fa5c1d714db0e3538c7f0715dcbc3104a78954..44a6462086e870ebb828548dc075536d44f17783 100644
 --- a/plugins/provider-usage/app.test.tsx
 +++ b/plugins/provider-usage/app.test.tsx
-@@ -180,6 +180,7 @@ describe("provider usage footer disclosure", () => {
+@@ -55,12 +55,14 @@ it("identifies visible percentages as quota used across provider tabs and window
+             label: "Five-hour limit",
+             usedPercent: 100,
+             resetsAt: new Date(Date.now() + 3 * 3600_000).toISOString(),
++            model: null,
+             cost: null,
+           },
+           {
+             label: "Weekly limit",
+             usedPercent: 25,
+             resetsAt: null,
++            model: null,
+             cost: null,
+           },
+         ],
+@@ -192,6 +194,7 @@ describe("provider usage footer disclosure", () => {
                email === "personal@example.com"
                  ? new Date(Date.now() + 51 * 60 * 60_000).toISOString()
                  : null,
@@ -4181,31 +3770,31 @@ index 414d06d4a240e1b4aab84137fb99109fa757c529..e6ae377578ca1b987f21634a41b64da3
              cost: null,
            },
          ],
-@@ -220,6 +221,7 @@ describe("provider usage footer disclosure", () => {
-                             label: "Five-hour limit",
-                             usedPercent: 82,
-                             resetsAt: "2099-09-02T18:42:00.000Z",
-+                            model: null,
-                             cost: null,
-                           },
-                         ],
-@@ -244,6 +246,7 @@ describe("provider usage footer disclosure", () => {
-                             label: "Weekly limit",
-                             usedPercent: 37,
-                             resetsAt: null,
-+                            model: null,
-                             cost: null,
-                           },
-                         ],
-@@ -276,6 +279,7 @@ describe("provider usage footer disclosure", () => {
-                             label: "Weekly limit",
-                             usedPercent: 97,
-                             resetsAt: null,
-+                            model: null,
-                             cost: null,
-                           },
-                         ],
-@@ -590,6 +594,7 @@ it.each([
+@@ -226,6 +229,7 @@ describe("provider usage footer disclosure", () => {
+                     label: "Five-hour limit",
+                     usedPercent: 82,
+                     resetsAt: "2099-09-02T18:42:00.000Z",
++                    model: null,
+                     cost: null,
+                   },
+                 ],
+@@ -250,6 +254,7 @@ describe("provider usage footer disclosure", () => {
+                     label: "Weekly limit",
+                     usedPercent: 37,
+                     resetsAt: null,
++                    model: null,
+                     cost: null,
+                   },
+                 ],
+@@ -282,6 +287,7 @@ describe("provider usage footer disclosure", () => {
+                     label: "Weekly limit",
+                     usedPercent: 97,
+                     resetsAt: null,
++                    model: null,
+                     cost: null,
+                   },
+                 ],
+@@ -582,6 +588,7 @@ it.each([
                        state === "reset-since-update"
                          ? new Date(Date.now() - 60_000).toISOString()
                          : null,
@@ -4213,36 +3802,27 @@ index 414d06d4a240e1b4aab84137fb99109fa757c529..e6ae377578ca1b987f21634a41b64da3
                      cost: null,
                    },
                  ],
-@@ -700,6 +705,7 @@ it("keeps a measured refresh when an older snapshot response arrives late", asyn
-               label: "Weekly limit",
-               usedPercent: 37,
-               resetsAt: null,
-+              model: null,
-               cost: null,
+@@ -670,6 +677,7 @@ it("shortens model-scoped window labels in the sidebar card", async () => {
+                 label,
+                 usedPercent: 10,
+                 resetsAt: null,
++                model: null,
+                 cost: null,
+               })),
              },
-           ],
-diff --git a/plugins/provider-usage/app.tsx b/plugins/provider-usage/app.tsx
-index b8b9d2f15623deb6a23a8c7cfd7802332c7aea6f..cf7e6026ccc2fed0e6aa0dc796b8900e09d5f8e2 100644
---- a/plugins/provider-usage/app.tsx
-+++ b/plugins/provider-usage/app.tsx
-@@ -195,9 +195,9 @@ function formatResetCountdown(resetsAt: string | null): string | null {
- }
- function shortWindowLabel(label: string): string {
-   return label
--    .replace(/^Five-hour limit$|^5 hours$/u, "5h")
--    .replace(/^Weekly limit$|^Weekly/u, "7d")
--    .replace(/^Daily limit$/u, "1d");
-+    .replace(/^Five-hour limit|^5 hours$/u, "5h")
-+    .replace(/^Weekly limit|^Weekly/u, "7d")
-+    .replace(/^Daily limit/u, "1d");
- }
- 
- function usageToneTextClass(usedPercent: number): string {
+@@ -733,6 +741,7 @@ it("keeps a measured refresh when an older snapshot response arrives late", asyn
+             label: "Weekly limit",
+             usedPercent: 37,
+             resetsAt: null,
++            model: null,
+             cost: null,
+           },
+         ],
 diff --git a/plugins/provider-usage/server.test.ts b/plugins/provider-usage/server.test.ts
-index 032dbe19a208eee1e6ca7f2bd8c6a4b3278353ca..891d14c2b93ea3a468bb99382f638103bd760490 100644
+index 91b24580bf267abb370b7999c57633b8f61c341f..45383a1120deb76cf1620faebdcbc1f3a09b5de9 100644
 --- a/plugins/provider-usage/server.test.ts
 +++ b/plugins/provider-usage/server.test.ts
-@@ -124,7 +124,7 @@ it("lists cheaply, fetches only the selected source/provider, preserves failed m
+@@ -352,7 +352,7 @@ it("lists cheaply, fetches only the selected source/provider, preserves failed m
                {
                  id: "host",
                  providerId: "codex",
@@ -4251,7 +3831,7 @@ index 032dbe19a208eee1e6ca7f2bd8c6a4b3278353ca..891d14c2b93ea3a468bb99382f638103
                  scope: { kind: "host", hostId: "host", hostName: "Machine" },
                },
              ],
-@@ -301,9 +301,16 @@ it("lists cheaply, fetches only the selected source/provider, preserves failed m
+@@ -535,9 +535,16 @@ it("lists cheaply, fetches only the selected source/provider, preserves failed m
          .filter(([args]) => args.method === usageFetchMethod)
          .at(-1)?.[0].input.resourceId,
      ).toBe("claude");
@@ -4271,7 +3851,7 @@ index 032dbe19a208eee1e6ca7f2bd8c6a4b3278353ca..891d14c2b93ea3a468bb99382f638103
      });
      expect(
        rpc.mock.calls
-@@ -409,7 +416,7 @@ it("collapses known account observations per machine, preserves unknown identiti
+@@ -644,7 +651,7 @@ it("collapses known account observations per machine, preserves unknown identiti
                        id: "week",
                        kind: "weekly",
                        label: "168 hour window",
@@ -4280,7 +3860,7 @@ index 032dbe19a208eee1e6ca7f2bd8c6a4b3278353ca..891d14c2b93ea3a468bb99382f638103
                        resetsAt: null,
                        cost: null,
                        usedPercent: pluginId === "adapter" ? 42 : 81,
-@@ -436,7 +443,13 @@ it("collapses known account observations per machine, preserves unknown identiti
+@@ -671,7 +678,13 @@ it("collapses known account observations per machine, preserves unknown identiti
                id: "adapter:account",
                usage: {
                  planLabel: "Max (20x)",
@@ -4296,10 +3876,10 @@ index 032dbe19a208eee1e6ca7f2bd8c6a4b3278353ca..891d14c2b93ea3a468bb99382f638103
              },
              { id: "adapter:unknown", usage: null },
 diff --git a/plugins/provider-usage/server.ts b/plugins/provider-usage/server.ts
-index 7b284041a0c74c5a3789e3015a30cdcc12ca9d0a..80bdfc09e9fad4ef6f2b4afd7b4b0a1315f39285 100644
+index 113195408166813aa74fb4e152829994f1097345..91492ed5100a0b643e3a243df96c69e9cc188cee 100644
 --- a/plugins/provider-usage/server.ts
 +++ b/plugins/provider-usage/server.ts
-@@ -73,6 +73,7 @@ function normalizedUsage(
+@@ -60,6 +60,7 @@ function normalizedUsage(
            label: window.label,
            usedPercent: window.usedPercent,
            resetsAt: window.resetsAt || null,
@@ -4307,7 +3887,7 @@ index 7b284041a0c74c5a3789e3015a30cdcc12ca9d0a..80bdfc09e9fad4ef6f2b4afd7b4b0a13
            cost: window.cost ?? null,
          })),
        };
-@@ -130,15 +131,16 @@ function resourceProvider(
+@@ -118,15 +119,16 @@ function resourceProvider(
    const metadata = providers.find(
      (provider) => provider.id === resource.providerId,
    );
@@ -4332,7 +3912,7 @@ index 7b284041a0c74c5a3789e3015a30cdcc12ca9d0a..80bdfc09e9fad4ef6f2b4afd7b4b0a13
      ...(resource.scope.kind === "shared"
        ? {
            signInHint:
-@@ -150,8 +152,10 @@ function resourceProvider(
+@@ -138,8 +140,10 @@ function resourceProvider(
      id: `${pluginId}:${resource.id}`,
      accountLabel:
        resource.scope.kind === "shared"
@@ -4346,7 +3926,7 @@ index 7b284041a0c74c5a3789e3015a30cdcc12ca9d0a..80bdfc09e9fad4ef6f2b4afd7b4b0a13
  }
  
 diff --git a/plugins/provider-usage/settings.test.tsx b/plugins/provider-usage/settings.test.tsx
-index c95ce4f05f43d18bab13b68ce6df26251d84dd5f..6a19bdddbbfd9211d40024e712f5ba2e423944f5 100644
+index e60bd3b32f2a0a1e92c00c12ab9c9d431115f931..2b443225b01810f89504a441affefe12e97e0e4e 100644
 --- a/plugins/provider-usage/settings.test.tsx
 +++ b/plugins/provider-usage/settings.test.tsx
 @@ -31,6 +31,7 @@ function account(id: string, providerId = "codex"): UsageProvider {
@@ -4358,7 +3938,7 @@ index c95ce4f05f43d18bab13b68ce6df26251d84dd5f..6a19bdddbbfd9211d40024e712f5ba2e
          },
        ],
 diff --git a/plugins/provider-usage/usage-schema.ts b/plugins/provider-usage/usage-schema.ts
-index c891734a4b0f5d06d68254bb50bb923dd8ba6453..e85a3f7bbebd4c7f40da4de1f28918a26bd53974 100644
+index 3ef9c0353a0d53884773cb4fc7d253cb1853e2ae..ee793538d95b71c96bceab572013eed4af1350e6 100644
 --- a/plugins/provider-usage/usage-schema.ts
 +++ b/plugins/provider-usage/usage-schema.ts
 @@ -10,6 +10,7 @@ export const usageWindowSchema = z.strictObject({

@@ -1,0 +1,23 @@
+{
+  "id": "informative-working-indicator",
+  "patchFile": "0007-informative-working-indicator.patch",
+  "patchSha256": "9ff297d55239fe38adbe463408fe1896390bd79b03ce1179dc2449d6d7d6175b",
+  "originBaseCommit": "bdbcd145556e7cabee9e521b044bb5a3c570616c",
+  "ownedPaths": [
+    "apps/app/src/components/thread/timeline/ThreadTimelineSurface.test.tsx",
+    "apps/app/src/components/thread/timeline/ThreadTimelineSurface.tsx",
+    "apps/app/src/components/thread/timeline/TimelineWorkingIndicator.tsx",
+    "apps/app/src/components/thread/timeline/active-turn-status.test.ts",
+    "apps/app/src/components/thread/timeline/active-turn-status.ts",
+    "packages/thread-view/src/timeline-row-title.ts",
+    "packages/thread-view/test/step-summary-pending.test.ts"
+  ],
+  "buildTargets": [
+    "@bb/thread-view",
+    "@bb/app"
+  ],
+  "testCommands": [
+    "pnpm --filter @bb/thread-view exec vitest run test/step-summary-pending.test.ts test/timeline-row-title.test.ts",
+    "pnpm --filter @bb/app exec vitest run src/components/thread/timeline/active-turn-status.test.ts src/components/thread/timeline/ThreadTimelineSurface.test.tsx src/components/thread/timeline/TimelineReasoning.test.tsx"
+  ]
+}
